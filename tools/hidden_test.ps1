@@ -1,4 +1,4 @@
-﻿# Runs a test command on a hidden Windows desktop, so no window shows up on screen while you work.
+# Runs a test command on a hidden Windows desktop, so no window shows up on screen while you work.
 # Canivete copies started from it run in test mode (CANIVETE_TEST): their own settings and log in
 # %TEMP%\CaniveteTest, no tray icon, hotkeys or Explorer entries, and they don't talk to the real copy.
 # Windows on that desktop can still be found, sent messages and captured with PrintWindow.
@@ -25,6 +25,45 @@ public static class HiddenDesk {
 }
 "@
 
+# A shell outside the user's desktop session (session 0: some tool shells, services) can't make a working
+# desktop: programs that load user32 die with 0xC0000142 and print nothing. Then run this same script in the
+# signed-in user's session through a one-shot scheduled task (no window, deleted afterwards) and relay its output.
+if (-not $env:CANIVETE_HT_RELAY) {
+  Add-Type -Name Wts -Namespace HT -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();'
+  $active = [HT.Wts]::WTSGetActiveConsoleSessionId()
+  if ($active -ne 0xFFFFFFFF -and (Get-Process -Id $PID).SessionId -ne $active) {
+    $work = Join-Path $env:TEMP ("ht_relay_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    New-Item -ItemType Directory -Force $work | Out-Null
+    $inner = Join-Path $work "run.ps1"
+    $res = Join-Path $work "result.txt"
+    $code = Join-Path $work "code.txt"
+    $cmdFile = Join-Path $work "cmd.txt"
+    Set-Content -Path $cmdFile -Value $Command -Encoding UTF8
+    $body = '$env:CANIVETE_HT_RELAY = "1"; Set-Location -LiteralPath ''' + (Get-Location).Path + '''; ' +
+            '$c = (Get-Content -LiteralPath ''' + $cmdFile + ''' -Raw -Encoding UTF8).TrimEnd(); ' +
+            '& powershell -NoProfile -ExecutionPolicy Bypass -File ''' + $PSCommandPath + ''' $c -TimeoutSec ' + $TimeoutSec +
+            ' *> ''' + $res + '''; Set-Content -Path ''' + $code + ''' -Value $LASTEXITCODE'
+    Set-Content -Path $inner -Value $body -Encoding UTF8
+    $name = "CaniveteHiddenTest-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name  # (the domain variable is wrong in session 0)
+    $act = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$inner`""
+    $prin = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds ($TimeoutSec + 120))
+    Register-ScheduledTask -TaskName $name -Action $act -Principal $prin -Settings $set -Force | Out-Null
+    try {
+      Start-ScheduledTask -TaskName $name
+      $deadline = (Get-Date).AddSeconds($TimeoutSec + 60)
+      while (-not (Test-Path $code) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    } finally {
+      Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-Path $code)) { "TIMED OUT waiting for the relayed run"; exit 1 }
+    if (Test-Path $res) { Get-Content $res }
+    $rc = [int](Get-Content $code -Raw).Trim()
+    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+    exit $rc
+  }
+}
 $testDir = Join-Path $env:TEMP "CaniveteTest"
 New-Item -ItemType Directory -Force $testDir | Out-Null
 $env:CANIVETE_TEST = $testDir

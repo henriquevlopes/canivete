@@ -27,6 +27,13 @@ public static class S {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int l, t, r, b; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+  [StructLayout(LayoutKind.Sequential)] public struct CDS { public IntPtr data; public int size; public IntPtr ptr; }
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, ref CDS l);
+  public static void EditorCommand(IntPtr h, string text) {  // the editor's test-mode commands (editor.cpp)
+    var cds = new CDS(); cds.data = (IntPtr)0x45444954; cds.size = text.Length * 2;
+    cds.ptr = Marshal.StringToHGlobalUni(text);
+    try { SendMessage(h, 0x004A, IntPtr.Zero, ref cds); } finally { Marshal.FreeHGlobal(cds.ptr); }
+  }
   public static void Capture(IntPtr h, string file) {
     RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, 0x585);  // invalidate, erase, frame, all children, update now
     RECT r; GetWindowRect(h, out r);
@@ -148,6 +155,19 @@ try {
         $h = Window $null "Canivete Editor" 15
         Start-Sleep -Milliseconds 800
         Shot $h "editor"
+        if ($h -ne [IntPtr]::Zero) {
+            # a hovered toolbar button, the frame panel with keyboard focus on a row, then a crop box
+            [void][S]::SendMessage($h, 0x0200, [IntPtr]0, [IntPtr]((22 -shl 16) -bor 30))      # WM_MOUSEMOVE
+            Start-Sleep -Milliseconds 200
+            Shot $h "editor_hover"
+            [S]::EditorCommand($h, "frame on`nbg gradient`npadding 6`ncorners 6`nshadow 1`npanel on`nfocus 1")
+            Start-Sleep -Milliseconds 300
+            Shot $h "editor_panel"
+            [S]::EditorCommand($h, "panel off`nframe off`nfocus -1`ntool c")
+            [void][S]::SendMessage($h, 0x0100, [IntPtr]0x27, [IntPtr]1)                         # Right arrow: a crop box
+            Start-Sleep -Milliseconds 300
+            Shot $h "editor_crop"
+        }
         StopAll
         Start-Process $Exe -ArgumentList "--alpha", "`"$pic`""
         $h = Window $null "Make alpha" 15
@@ -183,6 +203,7 @@ try {
 
     # ---- recording bar and save window -----------------------------------------------------------
     if (Want "recorder") {
+        $env:CANIVETE_BAR_VISIBLE = "1"
         Start-Process $Exe -ArgumentList "--gif-test", "200", "200", "320", "200", "2500"
         $h = Window "CaniveteGifBar" $null 10
         Start-Sleep -Milliseconds 700

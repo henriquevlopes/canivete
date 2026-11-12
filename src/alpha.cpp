@@ -6,6 +6,7 @@
 // Colors are compared mostly by hue: brightness counts less, so light and shadow across one painted surface
 // stay "background" while a differently colored detail on it stands out.
 #include "app.h"
+#include "fluent.h"
 #include "theme.h"
 
 #include "../res/resource.h"
@@ -385,7 +386,7 @@ Image Scale(const Mask& m, int n) {
 // ---- window --------------------------------------------------------------------------------
 
 constexpr wchar_t kClass[] = L"CaniveteAlpha";
-constexpr COLORREF kAccent = RGB(232, 44, 56);
+
 constexpr int kHintH = 34, kBarH = 52, kGap = 12;
 // Levels block under the result: histogram, gradient strip, handles; then its text line and the background swatch.
 constexpr int kHistH = 44, kStripH = 6, kHandleH = 12, kUnderRes = 8 + kHistH + kStripH + kHandleH + 22 + 26 + 8;
@@ -434,14 +435,8 @@ struct Win {
 Win* g_win = nullptr;
 
 void MakeFonts(Win& w) {
-    for (HFONT* f : {&w.ui, &w.bold})
-        if (*f) DeleteObject(*f);
-    NONCLIENTMETRICSW ncm{sizeof(ncm)};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, w.dpi);
-    w.ui = CreateFontIndirectW(&ncm.lfMessageFont);
-    LOGFONTW lf = ncm.lfMessageFont;
-    lf.lfWeight = FW_SEMIBOLD;
-    w.bold = CreateFontIndirectW(&lf);
+    w.ui = Fluent_Font(kTypeBody, w.dpi);  // shared Windows 11 fonts, never deleted
+    w.bold = Fluent_Font(kTypeBodyStrong, w.dpi);
 }
 
 std::wstring SizeLabel(const Win& w) {
@@ -580,7 +575,7 @@ void PaintLevels(Win& w, HDC b) {
     for (int x = 0; x <= W; x += 2)
         curve.push_back({L.left + x, hr.bottom - 1 - static_cast<LONG>(std::lround(Levels(static_cast<float>(x) / W, w.p) *
                                                                                    (hr.bottom - hr.top - 3)))});
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, w.Px(2)), kAccent);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, w.Px(2)), Pal().accent);
     HGDIOBJ oldPen = SelectObject(b, pen);
     Polyline(b, curve.data(), static_cast<int>(curve.size()));
     SelectObject(b, oldPen);
@@ -676,7 +671,7 @@ void Marker(Win& w, HDC b, POINT ip, bool detail) {
     const POINT c = ToScreen(w, ip.x + 0.5f, ip.y + 0.5f);
     const int r = w.Px(6);
     HGDIOBJ oldBrush = SelectObject(b, GetStockObject(NULL_BRUSH));
-    HPEN outer = CreatePen(PS_SOLID, w.Px(4), RGB(0, 0, 0)), inner = CreatePen(PS_SOLID, w.Px(2), detail ? RGB(255, 255, 255) : kAccent);
+    HPEN outer = CreatePen(PS_SOLID, w.Px(4), RGB(0, 0, 0)), inner = CreatePen(PS_SOLID, w.Px(2), detail ? RGB(255, 255, 255) : Pal().accent);
     for (HPEN pen : {outer, inner}) {
         HGDIOBJ old = SelectObject(b, pen);
         if (detail) Ellipse(b, c.x - r, c.y - r, c.x + r, c.y + r);
@@ -696,7 +691,7 @@ void Paint(Win& w, HDC hdc) {
 
     // hint
     Fill(b, {0, 0, rc.right, w.Px(kHintH)}, Pal().bar);
-    Fill(b, {0, w.Px(kHintH) - 1, rc.right, w.Px(kHintH)}, Pal().barLine);
+    Fill(b, {0, w.Px(kHintH) - 1, rc.right, w.Px(kHintH)}, Pal().divider);
     const wchar_t* drag = w.tool == T_RECT ? L"Drag a box around the part you want" : L"Drag around the part you want";
     std::wstring hint;
     if (w.p.detail.empty())
@@ -760,26 +755,21 @@ void Paint(Win& w, HDC hdc) {
 
     // buttons
     Fill(b, {0, rc.bottom - w.Px(kBarH), rc.right, rc.bottom}, Pal().bar);
-    Fill(b, {0, rc.bottom - w.Px(kBarH), rc.right, rc.bottom - w.Px(kBarH) + 1}, Pal().barLine);
-    SelectObject(b, GetStockObject(NULL_PEN));
-    SelectObject(b, GetStockObject(DC_BRUSH));
+    Fill(b, {0, rc.bottom - w.Px(kBarH), rc.right, rc.bottom - w.Px(kBarH) + 1}, Pal().divider);
     for (int i = 0; i < static_cast<int>(w.btns.size()); ++i) {
         const Btn& bt = w.btns[i];
         const bool hov = i == w.hover;
         const bool on = (bt.id == B_INVERT && w.p.invert) || (bt.id == B_LASSO && w.tool == T_LASSO) ||
                         (bt.id == B_RECT && w.tool == T_RECT);
-        const Palette& p = Pal();
-        COLORREF c = hov ? p.btnHover : p.btn;
-        if (bt.id == B_SAVE) c = hov ? RGB(245, 70, 80) : kAccent;
-        else if (on) c = hov ? p.btnOnHover : p.btnOn;
-        SetDCBrushColor(b, c);
-        RoundRect(b, bt.r.left, bt.r.top, bt.r.right + 1, bt.r.bottom + 1, w.Px(8), w.Px(8));
-        SelectObject(b, bt.id == B_SAVE ? w.bold : w.ui);
-        SetTextColor(b, bt.id == B_SAVE ? RGB(255, 255, 255) : p.btnText);
-        RECT tr = bt.r;
-        DrawTextW(b, bt.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    }
-    SelectObject(b, oldFont);
+        // 32 px Windows 11 buttons: standard, the accent one for Save; a chosen toggle gets the accent pill.
+        RECT r = bt.r;
+        const int h = w.Px(32), cy = (r.top + r.bottom) / 2;
+        r.top = cy - h / 2;
+        r.bottom = r.top + h;
+        Fluent_DrawButton(b, r, w.dpi, bt.label.c_str(), bt.id == B_SAVE ? w.bold : w.ui, bt.id == B_SAVE, hov, false, true,
+                          false, DT_NOPREFIX);
+        if (on) Fluent_DrawIndicator(b, r, w.dpi);
+    }    SelectObject(b, oldFont);
     BitBlt(hdc, 0, 0, rc.right, rc.bottom, b, 0, 0, SRCCOPY);
 }
 

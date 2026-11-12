@@ -3,6 +3,7 @@
 // editable (undo / redo) until the window closes.
 // Shape coordinates are image pixels; the window shows the image scaled down to fit.
 #include "app.h"
+#include "fluent.h"
 #include "theme.h"
 
 #include "../res/resource.h"
@@ -31,7 +32,6 @@ namespace G = Gdiplus;
 namespace {
 
 constexpr wchar_t kEditorClass[] = L"CaniveteEditor";
-constexpr COLORREF kAccent = RGB(232, 44, 56);
 constexpr UINT_PTR kTimerStatus = 1;
 
 // Same order as kTools (the toolbar shows them in this order).
@@ -162,7 +162,10 @@ struct Editor {
     int hover = -1;
     bool dirty = false;
     std::wstring status;  // short-lived message in the status bar
-    HFONT ui = nullptr, icons = nullptr, bold = nullptr;
+    bool keys = false;    // the last input was the keyboard: focus rings show
+    // Shared Windows 11 fonts (fluent.h; never deleted): body, caption (status bar), body strong
+    // (panel heading), the bold 16 px tool letters, the icon font.
+    HFONT ui = nullptr, caption = nullptr, strong = nullptr, bold = nullptr, icons = nullptr;
 
     int Px(int v) const { return MulDiv(v, static_cast<int>(dpi), 96); }
     int ImgW() const { return base.w; }
@@ -870,12 +873,14 @@ Image OutputImage(Editor& e) {
 
 // ---- layout --------------------------------------------------------------------------------
 
-constexpr int kToolbarH = 44, kStatusH = 24, kPanelW = 252;
+// Windows 11 command bar: 36 px buttons (2 px apart) on a 48 px bar, a 1 px divider between groups.
+constexpr int kToolbarH = 48, kStatusH = 28, kPanelW = 264;
+constexpr int kBtnW = 36, kBtnGap = 2, kSwatchW = 28, kSizeW = 30, kGroupGap = 17, kDoneW = 80;
 
 int ToolbarWidth(const Editor& e) {
-    const int btn = e.Px(34), sw = e.Px(26), sep = e.Px(14);
-    return e.Px(8) + kToolCount * btn + sep + kColorCount * sw + sep + 3 * e.Px(28) + sep + 2 * btn + sep + btn + sep +
-           5 * btn + e.Px(6) + e.Px(78) + e.Px(8);
+    const int btn = e.Px(kBtnW + kBtnGap), sw = e.Px(kSwatchW), sep = e.Px(kGroupGap);
+    return e.Px(8) + kToolCount * btn + sep + kColorCount * sw + sep + 3 * e.Px(kSizeW) + sep + 2 * btn + sep + btn +
+           sep + 5 * btn + e.Px(8) + e.Px(kDoneW) + e.Px(8);
 }
 
 // ---- zoom and pan ---------------------------------------------------------------------------
@@ -932,30 +937,32 @@ void Layout(Editor& e) {
     RECT rc;
     GetClientRect(e.hwnd, &rc);
     e.items.clear();
-    const int btn = e.Px(34), sw = e.Px(26), sep = e.Px(14), top = e.Px(5), h = e.Px(34);
+    const int btn = e.Px(kBtnW), gap = e.Px(kBtnGap), sw = e.Px(kSwatchW), sep = e.Px(kGroupGap);
+    const int h = e.Px(36), top = (e.Px(kToolbarH) - 1 - h) / 2;
     int x = e.Px(8);
-    auto add = [&](Item k, int i, int w) {
+    auto add = [&](Item k, int i, int w, int after = 0) {
         e.items.push_back({k, i, {x, top, x + w, top + h}});
-        x += w;
+        x += w + after;
     };
-    for (int i = 0; i < kToolCount; ++i) add(Item::Tool, i, btn);
+    for (int i = 0; i < kToolCount; ++i) add(Item::Tool, i, btn, gap);
     x += sep;
     for (int i = 0; i < kColorCount; ++i) add(Item::Color, i, sw);
     x += sep;
-    for (int i = 0; i < 3; ++i) add(Item::Size, i, e.Px(28));
+    for (int i = 0; i < 3; ++i) add(Item::Size, i, e.Px(kSizeW));
     x += sep;
-    add(Item::Undo, 0, btn);
-    add(Item::Redo, 0, btn);
+    add(Item::Undo, 0, btn, gap);
+    add(Item::Redo, 0, btn, gap);
     x += sep;
-    add(Item::Frame, 0, btn);
+    add(Item::Frame, 0, btn, gap);
     x += sep;
-    add(Item::Copy, 0, btn);
-    add(Item::Save, 0, btn);
-    add(Item::Alpha, 0, btn);
-    add(Item::NoBg, 0, btn);
-    add(Item::Upload, 0, btn);
-    x += e.Px(6);
-    add(Item::Done, 0, e.Px(78));
+    add(Item::Copy, 0, btn, gap);
+    add(Item::Save, 0, btn, gap);
+    add(Item::Alpha, 0, btn, gap);
+    add(Item::NoBg, 0, btn, gap);
+    add(Item::Upload, 0, btn, gap);
+    x += e.Px(8);
+    const int dh = e.Px(32);  // the accent button: a standard 32 px button
+    e.items.push_back({Item::Done, 0, {x, top + (h - dh) / 2, x + e.Px(kDoneW), top + (h - dh) / 2 + dh}});
 
     const LONG areaBottom = std::max<LONG>(e.Px(kToolbarH) + 1, rc.bottom - e.Px(kStatusH));
     e.imageArea = {0, e.Px(kToolbarH), rc.right, areaBottom};
@@ -985,17 +992,11 @@ void Layout(Editor& e) {
 }
 
 void MakeFonts(Editor& e) {
-    for (HFONT* f : {&e.ui, &e.icons, &e.bold})
-        if (*f) DeleteObject(*f);
-    NONCLIENTMETRICSW ncm{sizeof(ncm)};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, e.dpi);
-    e.ui = CreateFontIndirectW(&ncm.lfMessageFont);
-    LOGFONTW lf = ncm.lfMessageFont;
-    lf.lfWeight = FW_BOLD;
-    lf.lfHeight = -e.Px(16);
-    e.bold = CreateFontIndirectW(&lf);
-    e.icons = CreateFontW(-e.Px(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-                          L"Segoe MDL2 Assets");
+    e.ui = Fluent_Font(kTypeBody, e.dpi);
+    e.caption = Fluent_Font(kTypeCaption, e.dpi);
+    e.strong = Fluent_Font(kTypeBodyStrong, e.dpi);
+    e.bold = Fluent_FontPx(16, true, e.dpi);
+    e.icons = Fluent_IconFont(16, e.dpi);  // Segoe Fluent Icons, else Segoe MDL2 Assets
 }
 
 // ---- painting ------------------------------------------------------------------------------
@@ -1003,19 +1004,6 @@ void MakeFonts(Editor& e) {
 void Fill(HDC dc, const RECT& r, COLORREF c) {
     SetDCBrushColor(dc, c);
     FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-}
-
-void RoundFill(G::Graphics& g, const RECT& r, const G::Color& c, float rad) {
-    G::GraphicsPath p;
-    const float x = static_cast<float>(r.left), y = static_cast<float>(r.top);
-    const float w = static_cast<float>(r.right - r.left), h = static_cast<float>(r.bottom - r.top), d = rad * 2;
-    p.AddArc(x, y, d, d, 180, 90);
-    p.AddArc(x + w - d, y, d, d, 270, 90);
-    p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
-    p.AddArc(x, y + h - d, d, d, 90, 90);
-    p.CloseFigure();
-    G::SolidBrush b(c);
-    g.FillPath(&b, &p);
 }
 
 void ToolIcon(Editor& e, G::Graphics& g, HDC dc, Tool t, const RECT& r) {
@@ -1121,12 +1109,8 @@ void FrameIcon(Editor& e, G::Graphics& g, const RECT& r) {
     g.FillPath(&b, &p);
 }
 
-void Glyph(Editor& e, HDC dc, const wchar_t* glyph, const RECT& r, bool enabled) {
-    HGDIOBJ old = SelectObject(dc, e.icons);
-    SetTextColor(dc, enabled ? Pal().icon : Pal().iconOff);
-    RECT rr = r;
-    DrawTextW(dc, glyph, -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, old);
+void IconGlyph(Editor& e, HDC dc, wchar_t glyph, const RECT& r, bool enabled) {
+    Fluent_DrawGlyph(dc, r, glyph, 16, e.dpi, enabled ? Pal().icon : Pal().iconOff);
 }
 
 const wchar_t* Tip(const Editor& e, int i) {
@@ -1203,7 +1187,7 @@ void PaintCrop(Editor& e, HDC b) {
     if (e.cropBox && e.cropDrag != 1) {
         const float hs = static_cast<float>(e.Px(4));
         G::SolidBrush fill(G::Color(255, 255, 255, 255));
-        G::Pen ring(GC(kAccent), 1.5f);
+        G::Pen ring(GC(Pal().accent), 1.5f);
         for (int id = 0; id < 8; ++id) {
             const G::PointF h = BoxPoint(s, id);
             g.FillRectangle(&fill, h.X - hs, h.Y - hs, 2 * hs, 2 * hs);
@@ -1248,25 +1232,26 @@ bool IsSlider(int row) { return row == kRowPadding || row == kRowCorners || row 
 // Slider track ends (x) and its line (y).
 void Track(const Editor& e, int row, int& x0, int& x1, int& y) {
     const RECT& r = e.prow[row];
-    x0 = r.left + e.Px(8);
-    x1 = r.right - e.Px(8);
+    x0 = r.left + e.Px(10);  // the thumb (20 px) stays inside the row
+    x1 = r.right - e.Px(10);
     y = r.top + e.Px(36);
 }
 RECT SwitchRectFor(const Editor& e, int row) {
     const RECT& r = e.prow[row];
-    const int w = e.Px(38), h = e.Px(20), cy = (r.top + r.bottom) / 2;
-    return {r.right - w, cy - h / 2, r.right, cy - h / 2 + h};
+    const SIZE s = Fluent_SwitchSize(e.dpi);
+    const int cy = (r.top + r.bottom) / 2;
+    return {r.right - s.cx, cy - s.cy / 2, r.right, cy - s.cy / 2 + s.cy};
 }
 RECT SwatchRect(const Editor& e, int i) {
     const RECT& r = e.prow[kRowBg];
-    const int sz = e.Px(28), gap = (r.right - r.left - kFrameBgCount * sz) / (kFrameBgCount - 1);
+    const int sz = e.Px(32), gap = (r.right - r.left - kFrameBgCount * sz) / (kFrameBgCount - 1);
     const int x = r.left + i * (sz + gap), y = r.top + e.Px(26);
     return {x, y, x + sz, y + sz};
 }
 RECT SegmentRect(const Editor& e, int i) {
     const RECT& r = e.prow[kRowShape];
     const int w = r.right - r.left, y = r.top + e.Px(26);
-    return {r.left + w * i / kFrameShapeCount, y, r.left + w * (i + 1) / kFrameShapeCount, y + e.Px(28)};
+    return {r.left + w * i / kFrameShapeCount, y, r.left + w * (i + 1) / kFrameShapeCount, y + e.Px(32)};
 }
 
 void PanelText(Editor& e, HDC dc, const wchar_t* t, RECT r, COLORREF c, UINT fmt, HFONT f = nullptr) {
@@ -1276,67 +1261,38 @@ void PanelText(Editor& e, HDC dc, const wchar_t* t, RECT r, COLORREF c, UINT fmt
     SelectObject(dc, old);
 }
 
-void PaintSwitch(Editor& e, G::Graphics& g, const RECT& pr, bool on) {
-    const Palette& p = Pal();
-    const G::RectF r = RectF(pr);
-    G::GraphicsPath path;
-    RoundPath(path, r, r.Height / 2);
-    G::SolidBrush fill(GC(on ? p.accent : p.nav));
-    g.FillPath(&fill, &path);
-    if (!on) {
-        G::Pen line(GC(p.switchLine), std::max(1.f, e.Px(10) / 10.f));
-        g.DrawPath(&line, &path);
-    }
-    const float k = on ? r.Height - e.Px(8) : r.Height - e.Px(9), pad = (r.Height - k) / 2;
-    const float kx = on ? r.GetRight() - pad - k : r.X + pad;
-    G::SolidBrush knob(GC(on ? p.onAccent : p.switchKnob));
-    g.FillEllipse(&knob, kx, r.Y + pad, k, k);
-}
-
 void PaintPanel(Editor& e, HDC b) {
     const Palette& p = Pal();
     Fill(b, e.panelRect, p.bar);
-    Fill(b, {e.panelRect.left, e.panelRect.top, e.panelRect.left + 1, e.panelRect.bottom}, p.barLine);
+    Fill(b, {e.panelRect.left, e.panelRect.top, e.panelRect.left + 1, e.panelRect.bottom}, p.divider);
     SetBkMode(b, TRANSPARENT);
     G::Graphics g(b);
     g.SetSmoothingMode(G::SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(G::PixelOffsetModeHalf);
     const bool on = e.fr.on;
-    const COLORREF text = p.text, dim = p.grey;
+    const COLORREF text = p.text, dim = p.textDis;
+    const float rad4 = static_cast<float>(e.Px(4));
     for (int row = 0; row < kRowCount; ++row) {
         const RECT& r = e.prow[row];
         const bool active = row == kRowOn || (on && (row != kRowSoftness || e.fr.shadow));
         const COLORREF tc = active ? text : dim;
         RECT label{r.left, r.top, r.right, r.top + e.Px(22)};
         if (row == kRowOn || row == kRowShadow) {
-            RECT lr{r.left, r.top, r.right - e.Px(44), r.bottom};
-            PanelText(e, b, row == kRowOn ? L"Store-page frame" : L"Shadow", lr, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                      row == kRowOn ? e.bold : nullptr);
-            PaintSwitch(e, g, SwitchRectFor(e, row), row == kRowOn ? on : e.fr.shadow);
+            const RECT sr = SwitchRectFor(e, row);
+            RECT lr{r.left, r.top, sr.left - e.Px(8), r.bottom};
+            PanelText(e, b, row == kRowOn ? L"Store-page frame" : L"Shadow", lr, tc,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, row == kRowOn ? e.strong : nullptr);
+            Fluent_DrawSwitch(b, sr, e.dpi, row == kRowOn ? on : e.fr.shadow, false, true);
         } else if (IsSlider(row)) {
             const SliderDef d = SliderFor(row);
             const int v = *SliderValue(e, row);
             PanelText(e, b, d.name, label, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             const std::wstring val = std::to_wstring(v) + d.unit;
-            PanelText(e, b, val.c_str(), label, dim, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            PanelText(e, b, val.c_str(), label, active ? p.text2 : dim, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             int x0, x1, y;
             Track(e, row, x0, x1, y);
-            const float t = static_cast<float>(v - d.lo) / (d.hi - d.lo), kx = x0 + t * (x1 - x0);
-            const float th = static_cast<float>(e.Px(4));
-            G::GraphicsPath full, part;
-            RoundPath(full, G::RectF(static_cast<float>(x0), y - th / 2, static_cast<float>(x1 - x0), th), th / 2);
-            G::SolidBrush tr(GC(p.switchLine));
-            g.FillPath(&tr, &full);
-            if (kx > x0 + 1) {
-                RoundPath(part, G::RectF(static_cast<float>(x0), y - th / 2, kx - x0, th), th / 2);
-                G::SolidBrush ac(GC(active ? p.accent : p.switchLine));
-                g.FillPath(&ac, &part);
-            }
-            const float kr = static_cast<float>(e.Px(8));
-            G::SolidBrush knob(GC(active ? p.accent : p.switchLine));
-            G::Pen ring(GC(p.bar), static_cast<float>(e.Px(2)));
-            g.FillEllipse(&knob, kx - kr, y - kr, 2 * kr, 2 * kr);
-            g.DrawEllipse(&ring, kx - kr + 1, y - kr + 1, 2 * kr - 2, 2 * kr - 2);
+            Fluent_DrawSlider(b, {x0, y - e.Px(10), x1, y + e.Px(10)}, e.dpi, static_cast<float>(v - d.lo) / (d.hi - d.lo),
+                              e.pdrag == row, active);
         } else if (row == kRowBg) {
             const std::wstring lab = std::wstring(L"Background: ") + kFrameBgNames[static_cast<int>(e.fr.bg)];
             PanelText(e, b, lab.c_str(), label, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1344,7 +1300,7 @@ void PaintPanel(Editor& e, HDC b) {
                 const RECT sr = SwatchRect(e, i);
                 const G::RectF f = RectF(sr);
                 G::GraphicsPath sp;
-                RoundPath(sp, f, static_cast<float>(e.Px(6)));
+                RoundPath(sp, f, rad4);
                 const FrameBg kind = static_cast<FrameBg>(i);
                 g.SetClip(&sp);
                 if (kind == FrameBg::Gradient) {
@@ -1362,65 +1318,51 @@ void PaintPanel(Editor& e, HDC b) {
                     tmp.bg = kind;
                     G::SolidBrush sb(GC(FrameBgColor(tmp)));
                     g.FillRectangle(&sb, f);
-                    if (kind == FrameBg::Custom) {  // a "+": click picks the color
-                        G::Pen plus(IsLight(e.fr.custom) ? G::Color(200, 0, 0, 0) : G::Color(230, 255, 255, 255),
-                                    static_cast<float>(e.Px(2)) * 0.8f);
-                        const float cx = f.X + f.Width / 2, cy = f.Y + f.Height / 2, a = f.Width * 0.22f;
-                        g.DrawLine(&plus, cx - a, cy, cx + a, cy);
-                        g.DrawLine(&plus, cx, cy - a, cx, cy + a);
-                    }
                 }
                 g.ResetClip();
+                if (kind == FrameBg::Custom)  // an "Add" glyph: click picks the color
+                    Fluent_DrawGlyph(b, sr, Glyph::Add, 12, e.dpi, IsLight(e.fr.custom) ? RGB(0, 0, 0) : RGB(255, 255, 255));
+                // 1 px control stroke; the selected one: a 2 px accent ring 2 px outside it
                 const bool sel = static_cast<int>(e.fr.bg) == i;
-                G::Pen ring(GC(sel ? p.accent : p.ring), sel ? static_cast<float>(e.Px(2)) : 1.f);
-                G::GraphicsPath rp;
+                Fluent_RoundRect(b, sr, rad4, CLR_INVALID, p.ctlStroke, std::max(1.f, e.dpi / 96.f));
                 if (sel) {
-                    G::RectF o = f;
-                    o.Inflate(static_cast<float>(e.Px(2)), static_cast<float>(e.Px(2)));
-                    RoundPath(rp, o, static_cast<float>(e.Px(8)));
-                } else {
-                    RoundPath(rp, f, static_cast<float>(e.Px(6)));
+                    RECT o = sr;
+                    InflateRect(&o, e.Px(3), e.Px(3));
+                    Fluent_RoundRect(b, o, static_cast<float>(e.Px(6)), CLR_INVALID, active ? p.accent : p.ctlStrong,
+                                     static_cast<float>(e.Px(2)));
                 }
-                g.DrawPath(&ring, &rp);
             }
         } else if (row == kRowShape) {
             PanelText(e, b, L"Shape", label, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            // A segmented control: one control frame, the chosen part filled with the accent.
             RECT all = SegmentRect(e, 0);
             all.right = SegmentRect(e, kFrameShapeCount - 1).right;
-            G::GraphicsPath bgp;
-            RoundPath(bgp, RectF(all), static_cast<float>(e.Px(6)));
-            G::SolidBrush nb(GC(p.nav));
-            g.FillPath(&nb, &bgp);
-            G::Pen nl(GC(p.switchLine), 1);
-            g.DrawPath(&nl, &bgp);
+            Fluent_RoundRect(b, all, rad4, p.ctlFill, p.ctlStroke, std::max(1.f, e.dpi / 96.f));
             for (int i = 0; i < kFrameShapeCount; ++i) {
                 RECT sr = SegmentRect(e, i);
                 const bool sel = e.fr.shape == i;
                 if (sel) {
-                    G::RectF f = RectF(sr);
-                    f.Inflate(-static_cast<float>(e.Px(2)), -static_cast<float>(e.Px(2)));
-                    G::GraphicsPath sp;
-                    RoundPath(sp, f, static_cast<float>(e.Px(5)));
-                    G::SolidBrush ab(GC(active ? p.accent : p.switchLine));
-                    g.FillPath(&ab, &sp);
+                    RECT f = sr;
+                    InflateRect(&f, -e.Px(3), -e.Px(3));
+                    Fluent_RoundRect(b, f, static_cast<float>(e.Px(3)), active ? p.accent : p.accentDis);
+                } else if (i > 0 && e.fr.shape != i - 1) {  // a divider between two parts not chosen
+                    Fill(b, {sr.left, sr.top + e.Px(8), sr.left + 1, sr.bottom - e.Px(8)}, p.divider);
                 }
-                PanelText(e, b, kFrameShapeNames[i], sr, sel ? p.onAccent : tc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                PanelText(e, b, kFrameShapeNames[i], sr, sel ? (active ? p.onAccent : p.onAccentDis) : tc,
+                          DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
         }
-        if (row == e.pfocus) {  // keyboard focus
-            G::RectF f = RectF(r);
-            f.Inflate(static_cast<float>(e.Px(7)), static_cast<float>(e.Px(3)));
-            G::GraphicsPath fp;
-            RoundPath(fp, f, static_cast<float>(e.Px(6)));
-            G::Pen fpen(GC(p.accent), 1.5f);
-            g.DrawPath(&fpen, &fp);
+        if (row == e.pfocus && e.keys) {  // keyboard focus
+            RECT f = r;
+            InflateRect(&f, e.Px(8), e.Px(4));
+            Fluent_DrawFocus(b, f, e.dpi, 4);
         }
     }
-    RECT hint{e.prow[0].left, e.prow[kRowCount - 1].bottom + e.Px(14), e.prow[0].right, e.panelRect.bottom - e.Px(8)};
+    RECT hint{e.prow[0].left, e.prow[kRowCount - 1].bottom + e.Px(16), e.prow[0].right, e.panelRect.bottom - e.Px(8)};
     PanelText(e, b,
               L"Tab or Up/Down moves between settings, Left/Right changes them, Space switches. F closes this panel.\n"
               L"Copy, Save, Done and Upload give the framed picture.",
-              hint, p.grey, DT_LEFT | DT_WORDBREAK);
+              hint, p.text2, DT_LEFT | DT_WORDBREAK, e.caption);
 }
 
 void Paint(Editor& e, HDC hdc) {
@@ -1478,7 +1420,7 @@ void Paint(Editor& e, HDC hdc) {
             }
             const float hs = e.Px(4) * px;
             G::SolidBrush fill(G::Color(255, 255, 255, 255));
-            G::Pen ring(GC(kAccent), 1.5f * px);
+            G::Pen ring(GC(Pal().accent), 1.5f * px);
             for (const auto& [id, h] : Handles(s, e.sc)) {
                 g.FillRectangle(&fill, h.X - hs, h.Y - hs, 2 * hs, 2 * hs);
                 g.DrawRectangle(&ring, h.X - hs, h.Y - hs, 2 * hs, 2 * hs);
@@ -1502,8 +1444,9 @@ void Paint(Editor& e, HDC hdc) {
     if (e.tool == Tool::Crop && (e.cropBox || e.cropDrag == 1)) PaintCrop(e, b);
 
     // toolbar
-    Fill(b, {0, 0, rc.right, e.Px(kToolbarH)}, Pal().bar);
-    Fill(b, {0, e.Px(kToolbarH) - 1, rc.right, e.Px(kToolbarH)}, Pal().barLine);
+    const COLORREF barBg = Pal().bar;
+    Fill(b, {0, 0, rc.right, e.Px(kToolbarH)}, barBg);
+    Fill(b, {0, e.Px(kToolbarH) - 1, rc.right, e.Px(kToolbarH)}, Pal().divider);
     SetBkMode(b, TRANSPARENT);
     {
         G::Graphics g(b);
@@ -1512,19 +1455,23 @@ void Paint(Editor& e, HDC hdc) {
         for (int i = 0; i < static_cast<int>(e.items.size()); ++i) {
             const ItemRect& it = e.items[i];
             RECT r = it.r;
+            if (i > 0 && it.kind != Item::Done && r.left - e.items[i - 1].r.right >= e.Px(kGroupGap) - 1) {
+                // a group divider, 1 x 20, halfway between the groups
+                const int x = (e.items[i - 1].r.right + r.left) / 2, cy = (r.top + r.bottom) / 2;
+                Fill(b, {x, cy - e.Px(10), x + 1, cy + e.Px(10)}, Pal().divider);
+            }
             const bool selected = (it.kind == Item::Tool && static_cast<int>(e.tool) == it.index) ||
                                   (it.kind == Item::Color && e.color == it.index) ||
                                   (it.kind == Item::Size && e.size == it.index) ||
                                   (it.kind == Item::Frame && (e.fr.on || e.panel));
-            RECT inner = r;
-            InflateRect(&inner, -e.Px(2), 0);
-            if (it.kind == Item::Done) {
-                RoundFill(g, inner, i == e.hover ? GC(RGB(245, 70, 80)) : GC(kAccent), static_cast<float>(e.Px(4)));
-            } else if (selected) {
-                RoundFill(g, inner, GC(Pal().toolSel), static_cast<float>(e.Px(4)));
-            } else if (i == e.hover) {
-                RoundFill(g, inner, GC(Pal().toolHover), static_cast<float>(e.Px(4)));
+            if (it.kind == Item::Done) {  // the accent (primary) button
+                Fluent_DrawButton(b, r, e.dpi, L"Done", e.ui, true, i == e.hover, false, true, false);
+                continue;
             }
+            // Command bar buttons: subtle fill on hover, the selected one also gets the accent pill.
+            const bool usable = !((it.kind == Item::Undo && e.undo.empty()) || (it.kind == Item::Redo && e.redo.empty()));
+            Fluent_DrawSubtleButton(b, r, e.dpi, selected, i == e.hover && usable, false, barBg);
+            if (selected) r.bottom -= e.Px(3);  // the icon sits a little higher, above the pill
             const float cx = (r.left + r.right) / 2.f, cy = (r.top + r.bottom) / 2.f;
             switch (it.kind) {
             case Item::Tool:
@@ -1545,25 +1492,25 @@ void Paint(Editor& e, HDC hdc) {
                 break;
             }
             case Item::Undo:
-                Glyph(e, b, L"\xE7A7", r, !e.undo.empty());
+                IconGlyph(e, b, Glyph::Undo, r, !e.undo.empty());
                 break;
             case Item::Redo:
-                Glyph(e, b, L"\xE7A6", r, !e.redo.empty());
+                IconGlyph(e, b, Glyph::Redo, r, !e.redo.empty());
                 break;
             case Item::Frame:
                 FrameIcon(e, g, r);
                 break;
             case Item::Copy:
-                Glyph(e, b, L"\xE8C8", r, true);
+                IconGlyph(e, b, Glyph::Copy, r, true);
                 break;
             case Item::Save:
-                Glyph(e, b, L"\xE74E", r, true);
+                IconGlyph(e, b, Glyph::Save, r, true);
                 break;
             case Item::NoBg:
-                Glyph(e, b, L"\xE8C6", r, true);  // scissors: cut the subject out
+                IconGlyph(e, b, Glyph::Cut, r, true);  // scissors: cut the subject out
                 break;
             case Item::Upload:
-                Glyph(e, b, L"\xE898", r, true);
+                IconGlyph(e, b, Glyph::Upload, r, true);
                 break;
             case Item::Alpha: {
                 HGDIOBJ old = SelectObject(b, e.bold);
@@ -1573,14 +1520,8 @@ void Paint(Editor& e, HDC hdc) {
                 SelectObject(b, old);
                 break;
             }
-            case Item::Done: {
-                HGDIOBJ old = SelectObject(b, e.ui);
-                SetTextColor(b, RGB(255, 255, 255));
-                RECT rr = r;
-                DrawTextW(b, L"Done", -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                SelectObject(b, old);
+            case Item::Done:
                 break;
-            }
             }
         }
     }
@@ -1590,17 +1531,19 @@ void Paint(Editor& e, HDC hdc) {
     // status bar
     RECT sb{0, rc.bottom - e.Px(kStatusH), rc.right, rc.bottom};
     Fill(b, sb, Pal().bar);
-    Fill(b, {0, sb.top, rc.right, sb.top + 1}, Pal().barLine);
-    HGDIOBJ old = SelectObject(b, e.ui);
+    Fill(b, {0, sb.top, rc.right, sb.top + 1}, Pal().divider);
+    HGDIOBJ old = SelectObject(b, e.caption);
     wchar_t right[96];
     if (e.fr.on)
         swprintf_s(right, L"%d × %d  framed %d × %d   %d%%", e.ImgW(), e.ImgH(), CanvasW(e), CanvasH(e),
                    static_cast<int>(std::lround(e.zoom * 100)));
     else swprintf_s(right, L"%d × %d   %d%%", e.ImgW(), e.ImgH(), static_cast<int>(std::lround(e.zoom * 100)));
     RECT rr = sb;
-    rr.right -= e.Px(10);
+    rr.right -= e.Px(12);
     SetTextColor(b, Pal().status);
     DrawTextW(b, right, -1, &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SIZE rs{};
+    GetTextExtentPoint32W(b, right, static_cast<int>(wcslen(right)), &rs);
     std::wstring left;
     if (const wchar_t* t = Tip(e, e.hover)) left = t;
     else if (!e.status.empty()) left = e.status;
@@ -1620,8 +1563,8 @@ void Paint(Editor& e, HDC hdc) {
         left = L"Click a shape to select it.  Drag empty space to move around.  Ctrl+wheel = zoom.";
     else left = L"Drag to draw.  V = select shapes, C = crop, F = frame.  Space+drag = move around.  Ctrl+wheel = zoom (Ctrl+0 fit).  Enter = copy, save, close.";
     RECT lr = sb;
-    lr.left += e.Px(10);
-    lr.right -= e.Px(150);
+    lr.left += e.Px(12);
+    lr.right = rr.right - rs.cx - e.Px(24);
     SetTextColor(b, e.status.empty() || e.hover >= 0 ? Pal().hint : Pal().statusOk);
     DrawTextW(b, left.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(b, old);
@@ -2510,6 +2453,7 @@ void TestCommands(Editor& e, const std::wstring& text) {
             int row = -1;
             in >> row;
             e.pfocus = std::clamp(row, -1, kRowCount - 1);
+            e.keys = true;
         } else if (cmd == L"frame" || cmd == L"padding" || cmd == L"corners" || cmd == L"shadow" ||
                    cmd == L"softness" || cmd == L"bg" || cmd == L"shape") {
             in >> arg;
@@ -2634,6 +2578,7 @@ LRESULT CALLBACK EditorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_LBUTTONDOWN:
+        e.keys = false;  // the mouse: no focus rings
         OnLButtonDown(e, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_LBUTTONDBLCLK: {  // double-click a text to edit it; otherwise a normal click (quick markers)
@@ -2723,6 +2668,10 @@ LRESULT CALLBACK EditorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Redraw(e);
         return 0;
     case WM_KEYDOWN:
+        if (!e.keys && wp != VK_SHIFT && wp != VK_CONTROL && wp != VK_MENU) {  // focus rings show from now on
+            e.keys = true;
+            if (e.panel && e.pfocus >= 0) Redraw(e);
+        }
         if (wp == VK_SPACE && e.panel && e.pfocus >= 0 && !e.typing) {  // Space works the focused frame control
             if (!(lp & (1 << 30))) OnKey(e, VK_SPACE);
             return 0;
@@ -2758,8 +2707,6 @@ LRESULT CALLBACK EditorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Close(e);
         return 0;
     case WM_NCDESTROY: {
-        for (HFONT f : {e.ui, e.icons, e.bold})
-            if (f) DeleteObject(f);
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         delete ep;
         if (--g_open == 0 && !g_mainWnd) PostQuitMessage(0);

@@ -387,6 +387,53 @@ void Fluent_DrawButton(HDC dc, const RECT& r, UINT dpi, const wchar_t* text, HFO
     }
 }
 
+COLORREF Fluent_Mix(COLORREF a, COLORREF b, float t) { return Mix(a, b, t); }
+
+void Fluent_DrawIndicator(HDC dc, const RECT& r, UINT dpi) {
+    const Palette& p = Pal();
+    const float w = static_cast<float>(Fluent_Px(dpi, 16)), h = static_cast<float>(std::max(2, Fluent_Px(dpi, 3)));
+    const float x = (r.left + r.right - w) / 2.0f, y = r.bottom - Fluent_Px(dpi, 2) - h;
+    Smooth s(dc);
+    FillRound(*s.g, Gdiplus::RectF(x, y, w, h), h / 2, p.highContrast ? p.onAccent : p.accent, CLR_INVALID, 0);
+}
+
+void Fluent_DrawSubtleButton(HDC dc, const RECT& r, UINT dpi, bool selected, bool hot, bool pressed, COLORREF under) {
+    const Palette& p = Pal();
+    COLORREF fill = CLR_INVALID;
+    if (p.highContrast) {
+        if (selected || hot || pressed) fill = p.accent;
+    } else {
+        // Windows' subtle fills are translucent black / white over what lies under them.
+        const COLORREF ink = p.dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
+        if (pressed) fill = Mix(under, ink, p.dark ? 0.04f : 0.024f);
+        else if (selected && hot) fill = Mix(under, ink, p.dark ? 0.09f : 0.06f);
+        else if (selected || hot) fill = Mix(under, ink, p.dark ? 0.06f : 0.037f);
+    }
+    if (fill != CLR_INVALID) Fluent_RoundRect(dc, r, static_cast<float>(Fluent_Px(dpi, 4)), fill);
+    if (selected) Fluent_DrawIndicator(dc, r, dpi);
+}
+
+void Fluent_DrawSlider(HDC dc, const RECT& track, UINT dpi, float t, bool hot, bool enabled) {
+    const Palette& p = Pal();
+    t = std::clamp(t, 0.0f, 1.0f);
+    Smooth s(dc);
+    const float cy = (track.top + track.bottom) / 2.0f, th = static_cast<float>(Fluent_Px(dpi, 4));
+    const float x0 = static_cast<float>(track.left), x1 = static_cast<float>(track.right);
+    const float kx = x0 + t * (x1 - x0);
+    const COLORREF on = enabled ? (hot ? p.accentHover : p.accent) : p.accentDis;
+    FillRound(*s.g, Gdiplus::RectF(x0 - th / 2, cy - th / 2, x1 - x0 + th, th), th / 2, enabled ? p.ctlStrong : p.textDis,
+              CLR_INVALID, 0);
+    if (kx > x0) FillRound(*s.g, Gdiplus::RectF(x0 - th / 2, cy - th / 2, kx - x0 + th, th), th / 2, on, CLR_INVALID, 0);
+    // Thumb: a 20 px disc in the control color with a thin outline, an accent dot inside (12, 14 when hot).
+    const float d = static_cast<float>(Fluent_Px(dpi, 20));
+    const COLORREF disc = p.highContrast ? p.base : p.dark ? RGB(0x45, 0x45, 0x45) : RGB(0xFF, 0xFF, 0xFF);
+    FillRound(*s.g, Gdiplus::RectF(kx - d / 2, cy - d / 2, d, d), d / 2, disc, p.highContrast ? p.text : p.ctlStroke,
+              std::max(1.0f, dpi / 96.0f));
+    const float k = static_cast<float>(Fluent_Px(dpi, hot && enabled ? 14 : 12));
+    Gdiplus::SolidBrush kb(Gp(on));
+    s.g->FillEllipse(&kb, kx - k / 2, cy - k / 2, k, k);
+}
+
 void Fluent_DrawProgress(HDC dc, const RECT& r, UINT dpi, int pos, ULONGLONG phase, COLORREF fill, COLORREF bg) {
     const Palette& p = Pal();
     if (fill == CLR_INVALID) fill = p.accent;
