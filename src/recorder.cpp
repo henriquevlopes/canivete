@@ -7,8 +7,10 @@
 // recording, and the sound (audio.cpp) leaves the same span out. "Show keys and clicks" (overlay.cpp)
 // is drawn into each frame. The save window has a timeline (trim.cpp) to cut off the start or the end.
 #include "app.h"
+#include "fluent.h"
 #include "theme.h"
 
+#include <windowsx.h>
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
@@ -104,7 +106,7 @@ struct State {
     std::unique_ptr<Recording> rec;
     HWND bar = nullptr, save = nullptr;
     HWND borders[4]{};
-    HFONT barFont = nullptr, saveFont = nullptr, bigFont = nullptr;
+    HFONT barFont = nullptr, barBody = nullptr, saveFont = nullptr, bigFont = nullptr;
     std::atomic<bool> cancelEncode{false};
     std::thread encoders[kGifPresetCount];
     Encoded enc[kGifPresetCount];
@@ -693,8 +695,6 @@ LRESULT CALLBACK SaveProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         R.trim = nullptr;  // (destroyed right after this; it no longer paints the pictures freed here)
         R.rec.reset();
         R.save = nullptr;
-        if (R.saveFont) DeleteObject(R.saveFont);
-        if (R.bigFont) DeleteObject(R.bigFont);
         R.saveFont = R.bigFont = nullptr;
         return 0;
     }
@@ -710,9 +710,9 @@ void OpenSaveWindow() {
     const int W = Px(500), pad = Px(16), btnH = Px(58), trimH = Px(214);
     const bool canUpload = Upload_Ready();
     const int H = pad + Px(24) + Px(8) + kGifPresetCount * (btnH + Px(6)) + (canUpload ? Px(30) : 0) + Px(8) +
-                  trimH + Px(12) + Px(28) + pad;
+                  trimH + Px(12) + Px(32) + pad;
     RECT wr{0, 0, W, H};
-    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU, ex = WS_EX_DLGMODALFRAME;
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU, ex = 0;  // a normal Windows 11 title bar
     AdjustWindowRectExForDpi(&wr, style, FALSE, ex, dpi);
     const RECT work = WorkAreaAt(area);
     const int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
@@ -724,8 +724,8 @@ void OpenSaveWindow() {
         if (last == PresetKey(i)) R.def = i;
     R.save = CreateWindowExW(ex, kSaveClass, rec.video ? L"Save video" : L"Save GIF", style, x, y, ww, wh, nullptr,
                              nullptr, g_hinst, nullptr);
-    R.saveFont = MessageFont(dpi, 1.0, false);
-    R.bigFont = MessageFont(dpi, 1.0, true);
+    R.saveFont = Fluent_Font(kTypeBody, dpi);  // shared fonts, never deleted
+    R.bigFont = Fluent_Font(kTypeBodyStrong, dpi);
 
     R.trimFrom = 0;
     R.trimTo = rec.durationMs;
@@ -767,14 +767,15 @@ void OpenSaveWindow() {
     }
     UpdateInfo();
     HWND d = CreateWindowExW(0, WC_BUTTONW, L"Discard", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                             W - pad - Px(100), H - pad - Px(28), Px(100), Px(28), R.save,
+                             W - pad - Px(100), H - pad - Px(32), Px(100), Px(32), R.save,
                              reinterpret_cast<HMENU>(IDC_DISCARD), g_hinst, nullptr);
     SendMessageW(d, WM_SETFONT, reinterpret_cast<WPARAM>(R.saveFont), FALSE);
     HWND hint = CreateWindowExW(0, WC_STATICW, L"Saved to your screenshots folder and copied.",
-                                WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_ENDELLIPSIS, pad, H - pad - Px(24),
+                                WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_ENDELLIPSIS, pad, H - pad - Px(26),
                                 W - 3 * pad - Px(100), Px(22), R.save, nullptr, g_hinst, nullptr);
     SendMessageW(hint, WM_SETFONT, reinterpret_cast<WPARAM>(R.saveFont), FALSE);
     Theme_Window(R.save);
+    Fluent_StyleWindow(R.save);
     ShowWindow(R.save, SW_SHOW);
     SetForegroundWindow(R.save);
     SetFocus(d);
@@ -794,8 +795,7 @@ void CloseRecordingWindows() {
         b = nullptr;
     }
     R.bar = nullptr;
-    if (R.barFont) DeleteObject(R.barFont);
-    R.barFont = nullptr;
+    R.barFont = R.barBody = nullptr;
 }
 
 // Video: the save window offers the recording as it is plus two smaller copies.
@@ -842,35 +842,59 @@ void TogglePause() {
     const bool p = !R.rec->pauseReq;
     R.rec->pauseReq = p;
     Log(p ? L"Recording paused" : L"Recording resumed");
-    if (R.bar) {
-        SetDlgItemTextW(R.bar, IDC_PAUSE, p ? L"Resume" : L"Pause");
-        RECT tr{0, 0, Px(92), Px(40)};
-        InvalidateRect(R.bar, &tr, FALSE);
-    }
+    if (R.bar) InvalidateRect(R.bar, nullptr, FALSE);
 }
 
-void PaintBar(HWND h, HDC dc) {
+// The recording bar paints its own buttons (Windows 11 look); it never takes focus, so there are no child windows.
+struct BarUi {
+    int hot = -1, down = -1;  // index in the list below, -1 none
+    bool keys = false;        // "Keys" switch
+    bool track = false;
+} g_bar;
+enum BarBtn { kBtnPause, kBtnKeys, kBtnStop, kBtnCancel, kBtnCount };
+constexpr int kBarW = 456, kBarH = 48, kBarCtlH = 32;
+
+UINT BarDpi() { return static_cast<UINT>(std::lround(R.scale * 96)); }
+RECT BarBtnRect(int i) {
+    static const int x[kBtnCount] = {100, 188, 280, 368}, w[kBtnCount] = {80, 84, 80, 80};
+    const int top = Px((kBarH - kBarCtlH) / 2.0);
+    return {Px(x[i]), top, Px(x[i] + w[i]), top + Px(kBarCtlH)};
+}
+int BarHit(int x, int y) {
+    const POINT p{x, y};
+    for (int i = 0; i < kBtnCount; ++i) {
+        const RECT r = BarBtnRect(i);
+        if (PtInRect(&r, p)) return i;
+    }
+    return -1;
+}
+
+void PaintBarContent(HWND h, HDC dc) {
     RECT rc;
     GetClientRect(h, &rc);
-    FillRect(dc, &rc, Theme_Brush(Pal().footer));
+    const Palette& p = Pal();
+    const UINT dpi = BarDpi();
+    FillRect(dc, &rc, Theme_Brush(p.highContrast ? p.base : p.card));
+    if (!Fluent_IsWin11() || p.highContrast) {  // (Windows 11 draws its own border color around the rounded window)
+        HBRUSH br = CreateSolidBrush(p.highContrast ? p.text : p.cardStroke);
+        FrameRect(dc, &rc, br);
+        DeleteObject(br);
+    }
+    SetBkMode(dc, TRANSPARENT);
     const int cy = (rc.bottom - rc.top) / 2, d = Px(10);
-    HGDIOBJ oldB = SelectObject(dc, GetStockObject(DC_BRUSH));
-    HGDIOBJ oldP = SelectObject(dc, GetStockObject(NULL_PEN));
     // Grey dot and "…" until the first frame is taken (the video encoder needs a moment to start).
     // Paused: two bars instead of the dot, and "Paused" instead of the time (which stands still).
     const bool live = R.rec && R.rec->started;
     const bool paused = live && R.rec->paused;
     if (paused) {
-        SetDCBrushColor(dc, Pal().grey);
-        const RECT b1{Px(10), cy - d / 2, Px(10) + d * 2 / 5, cy + d / 2}, b2{Px(10) + d * 3 / 5, cy - d / 2, Px(10) + d, cy + d / 2};
-        FillRect(dc, &b1, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        FillRect(dc, &b2, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        HBRUSH gb = CreateSolidBrush(p.text2);
+        const RECT b1{Px(14), cy - d / 2, Px(14) + d * 2 / 5, cy + d / 2}, b2{Px(14) + d * 3 / 5, cy - d / 2, Px(14) + d, cy + d / 2};
+        FillRect(dc, &b1, gb);
+        FillRect(dc, &b2, gb);
+        DeleteObject(gb);
     } else {
-        SetDCBrushColor(dc, live ? kRed : RGB(150, 150, 150));
-        Ellipse(dc, Px(10), cy - d / 2, Px(10) + d, cy + d / 2);
+        Fluent_RoundRect(dc, {Px(14), cy - d / 2, Px(14) + d, cy + d / 2}, d / 2.0f, live ? kRed : p.textDis);
     }
-    SelectObject(dc, oldB);
-    SelectObject(dc, oldP);
     wchar_t s[32] = L"…";
     if (paused) {
         wcscpy_s(s, L"Paused");
@@ -879,11 +903,55 @@ void PaintBar(HWND h, HDC dc) {
         swprintf_s(s, L"%u:%02u", secs / 60, secs % 60);
     }
     HGDIOBJ oldF = SelectObject(dc, R.barFont);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, Pal().text);
-    RECT tr{Px(26), 0, Px(92), rc.bottom};
-    DrawTextW(dc, s, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    SetTextColor(dc, p.text);
+    RECT tr{Px(32), 0, Px(98), rc.bottom};
+    DrawTextW(dc, s, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
     SelectObject(dc, oldF);
+
+    const bool pauseReq = R.rec && R.rec->pauseReq;
+    for (int i = 0; i < kBtnCount; ++i) {
+        const RECT r = BarBtnRect(i);
+        const bool hot = g_bar.hot == i, down = g_bar.down == i && hot;
+        if (i == kBtnKeys) {  // a switch with its label; the whole area reacts to the mouse
+            if (hot) Fluent_RoundRect(dc, r, static_cast<float>(Px(4)), down ? p.subtlePressed : p.subtleHover);
+            const SIZE ss = Fluent_SwitchSize(dpi);
+            const RECT sr{r.left + Px(8), cy - ss.cy / 2, r.left + Px(8) + ss.cx, cy - ss.cy / 2 + ss.cy};
+            Fluent_DrawSwitch(dc, sr, dpi, g_bar.keys, hot, true);
+            SelectObject(dc, R.barBody);
+            SetTextColor(dc, p.text);
+            RECT lr{sr.right + Px(8), r.top, r.right, r.bottom};
+            DrawTextW(dc, L"Keys", -1, &lr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+            continue;
+        }
+        const wchar_t* text = i == kBtnPause ? (pauseReq ? L"Resume" : L"Pause") : i == kBtnStop ? L"Stop" : L"Cancel";
+        Fluent_DrawButton(dc, r, dpi, text, i == kBtnStop ? R.barFont : R.barBody, i == kBtnStop, hot, down, true, false,
+                          DT_NOPREFIX);
+    }
+}
+
+void PaintBar(HWND h, HDC dc) {  // double-buffered: no flicker on the 4 times a second the time changes
+    RECT rc;
+    GetClientRect(h, &rc);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    PaintBarContent(h, mem);
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+void BarAction(int i) {
+    if (i == kBtnStop) Recorder_Stop();
+    else if (i == kBtnPause) TogglePause();
+    else if (i == kBtnKeys) {
+        g_bar.keys = !g_bar.keys;
+        Overlay_SetOn(g_bar.keys);
+    } else if (i == kBtnCancel && R.rec) {
+        R.rec->cancelled = true;
+        R.rec->stop = true;
+    }
 }
 
 LRESULT CALLBACK BarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -899,12 +967,8 @@ LRESULT CALLBACK BarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     case WM_TIMER:
         if (wp == kTimerTick) {
-            RECT tr{0, 0, Px(92), Px(40)};
+            RECT tr{0, 0, Px(100), Px(kBarH)};
             InvalidateRect(h, &tr, FALSE);
-            if (R.rec) {  // the button follows the state (the pause may come from the hotkey or a test)
-                const bool p = R.rec->pauseReq;
-                SetDlgItemTextW(h, IDC_PAUSE, p ? L"Resume" : L"Pause");
-            }
         } else if (wp == kTimerTestStop) {
             KillTimer(h, kTimerTestStop);
             Recorder_Stop();
@@ -913,31 +977,47 @@ LRESULT CALLBACK BarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_HOTKEY:
         if (wp == kPauseHotkey) TogglePause();
         return 0;
-    case WM_COMMAND:
-        if (LOWORD(wp) == IDC_STOP) Recorder_Stop();
-        else if (LOWORD(wp) == IDC_PAUSE) TogglePause();
-        else if (LOWORD(wp) == IDC_KEYS && HIWORD(wp) == BN_CLICKED)
-            Overlay_SetOn(SendMessageW(reinterpret_cast<HWND>(lp), BM_GETCHECK, 0, 0) == BST_CHECKED);
-        else if (LOWORD(wp) == IDC_CANCELREC && R.rec) {
-            R.rec->cancelled = true;
-            R.rec->stop = true;
+    case WM_MOUSEMOVE: {
+        const int hit = BarHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (!g_bar.track) {
+            TRACKMOUSEEVENT te{sizeof(te), TME_LEAVE, h, 0};
+            g_bar.track = TrackMouseEvent(&te) != 0;
+        }
+        if (hit != g_bar.hot) {
+            g_bar.hot = hit;
+            InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_bar.track = false;
+        if (g_bar.hot != -1) {
+            g_bar.hot = -1;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        g_bar.down = BarHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (g_bar.down >= 0) SetCapture(h);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONUP: {
+        const int was = g_bar.down, hit = BarHit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        g_bar.down = -1;
+        if (GetCapture() == h) ReleaseCapture();
+        InvalidateRect(h, nullptr, FALSE);
+        if (was >= 0 && was == hit) BarAction(was);
+        return 0;
+    }
     case WM_REC_DONE:
         RecordingDone(wp != 0);
         return 0;
-    case WM_CTLCOLORBTN:
-        return reinterpret_cast<LRESULT>(Theme_Brush(Pal().footer));
-    case WM_CTLCOLORSTATIC:  // the Keys check box
-        SetBkColor(reinterpret_cast<HDC>(wp), Pal().footer);
-        SetTextColor(reinterpret_cast<HDC>(wp), Pal().text);
-        return reinterpret_cast<LRESULT>(Theme_Brush(Pal().footer));
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;  // clicking Stop must not take focus from the app being recorded
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
-
 void RegisterClasses() {
     static bool done = false;
     if (done) return;
@@ -945,9 +1025,11 @@ void RegisterClasses() {
     WNDCLASSEXW wc{sizeof(wc)};
     wc.hInstance = g_hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = BarProc;
     wc.lpszClassName = kBarClass;
     RegisterClassExW(&wc);
+    wc.style = 0;
     wc.lpfnWndProc = DefWindowProcW;
     wc.lpszClassName = kBorderClass;
     wc.hbrBackground = CreateSolidBrush(kRed);
@@ -978,32 +1060,22 @@ void ShowRecordingWindows(const RECT& r) {
         ShowWindow(R.borders[i], SW_SHOWNOACTIVATE);
     }
     // Bar: below the area, else above it, else inside its bottom edge.
-    const int bw = Px(422), bh = Px(40);
+    const int bw = Px(kBarW), bh = Px(kBarH);
     const RECT work = WorkAreaAt(r);
     int x = std::clamp(static_cast<int>(r.left), static_cast<int>(work.left), static_cast<int>(work.right) - bw);
     int y = r.bottom + t + Px(6);
     if (y + bh > work.bottom) y = r.top - t - Px(6) - bh;
     if (y < work.top) y = r.bottom - bh - Px(8);
     R.bar = CreateWindowExW(ex, kBarClass, R.rec && R.rec->video ? L"Canivete video recording" : L"Canivete GIF recording",
-                            WS_POPUP | WS_BORDER, x, y, bw, bh, nullptr, nullptr,
+                            WS_POPUP, x, y, bw, bh, nullptr, nullptr,
                             g_hinst, nullptr);
-    SetWindowDisplayAffinity(R.bar, kExcludeFromCapture);
-    R.barFont = MessageFont(dpi, 1.0, true);
+    // (Screenshot tool only: in test mode CANIVETE_BAR_VISIBLE=1 lets PrintWindow see the bar.)
+    if (!(TestMode() && GetEnvironmentVariableW(L"CANIVETE_BAR_VISIBLE", nullptr, 0) > 0))
+        SetWindowDisplayAffinity(R.bar, kExcludeFromCapture);
+    R.barFont = Fluent_Font(kTypeBodyStrong, dpi);  // shared fonts, never deleted
+    R.barBody = Fluent_Font(kTypeBody, dpi);
+    g_bar = BarUi{};
     const bool video = R.rec && R.rec->video;
-    struct {
-        int id;
-        const wchar_t* text;
-        DWORD style;
-        int x, w;
-    } const buttons[] = {{IDC_PAUSE, L"Pause", BS_PUSHBUTTON, 96, 76},
-                         {IDC_KEYS, L"Keys", BS_AUTOCHECKBOX, 180, 70},
-                         {IDC_STOP, L"Stop", BS_DEFPUSHBUTTON, 256, 76},
-                         {IDC_CANCELREC, L"Cancel", BS_PUSHBUTTON, 338, 76}};
-    for (const auto& b : buttons) {
-        HWND c = CreateWindowExW(0, WC_BUTTONW, b.text, WS_CHILD | WS_VISIBLE | b.style, Px(b.x), Px(6), Px(b.w),
-                                 bh - Px(14), R.bar, reinterpret_cast<HMENU>(static_cast<INT_PTR>(b.id)), g_hinst, nullptr);
-        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(R.barFont), FALSE);
-    }
     // Show keys and clicks: as set for this kind of recording; the check box turns it on or off.
     const bool keys = video ? g_settings.videoShowKeys : g_settings.gifShowKeys;
     Overlay_Begin(r, video ? g_settings.videoAllKeys : g_settings.gifAllKeys, dpi);
@@ -1011,13 +1083,14 @@ void ShowRecordingWindows(const RECT& r) {
     for (const std::wstring* k : {&g_settings.hkGif, &g_settings.hkVideo, &g_settings.hkGifPause, &g_settings.hkVideoPause})
         if (ParseHotkey(*k, hk)) Overlay_Ignore(hk);
     Overlay_SetOn(keys);
-    CheckDlgButton(R.bar, IDC_KEYS, keys ? BST_CHECKED : BST_UNCHECKED);
+    g_bar.keys = keys;
     // The pause hotkey is only taken while recording (tests never take hotkeys).
     if (!TestMode() && ParseHotkey(video ? g_settings.hkVideoPause : g_settings.hkGifPause, hk) && hk.vk) {
         R.pauseKey = RegisterHotKey(R.bar, kPauseHotkey, hk.mods, hk.vk) != 0;
         if (!R.pauseKey) Log(L"Pause hotkey %s is taken by another app", HotkeyText(hk).c_str());
     }
     Theme_Window(R.bar);
+    Fluent_StylePopup(R.bar);  // rounded corners and the border color (never part of the recording: excluded above)
     ShowWindow(R.bar, SW_SHOWNOACTIVATE);
     SetTimer(R.bar, kTimerTick, 250, nullptr);
 }

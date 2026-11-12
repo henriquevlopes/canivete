@@ -166,7 +166,7 @@ void Paint(Trim& t, HDC dc) {
         for (int i = 0; i < 2; ++i) {
             const float x = i == 0 ? a - hw : b;
             Gdiplus::GraphicsPath hp;
-            RoundRect(hp, x, top, hw, hh, static_cast<float>(Px(t, 3)));
+            RoundRect(hp, x, top, hw, hh, static_cast<float>(Px(t, 4)));
             Gdiplus::SolidBrush fill(C(pal.accent));
             g.FillPath(&fill, &hp);
             if (focused && i == t.active) {  // the handle the keys move
@@ -190,7 +190,7 @@ void Paint(Trim& t, HDC dc) {
     else
         swprintf_s(s, L"%s – %s  ·  %.1f s of %.1f s", Clock(t.from).c_str(), Clock(t.to).c_str(), len / 1000.0,
                    t.duration / 1000.0);
-    SetTextColor(dc, pal.grey);
+    SetTextColor(dc, pal.text2);
     RECT lr = l.label;
     lr.left += Px(t, 8);
     lr.right -= Px(t, 8);

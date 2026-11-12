@@ -72,6 +72,16 @@ SIZE Fluent_SwitchSize(UINT dpi);
 // A button drawn by hand (picture windows, the toast): standard or accent.
 void Fluent_DrawButton(HDC dc, const RECT& r, UINT dpi, const wchar_t* text, HFONT font, bool accent, bool hot,
                        bool pressed, bool enabled, bool focus, UINT textFlags = 0);
+// A toolbar (command bar) button: no frame, a subtle fill when hovered, pressed or selected, radius 4;
+// a selected one also gets the accent pill under its icon. under = the bar color behind it.
+void Fluent_DrawSubtleButton(HDC dc, const RECT& r, UINT dpi, bool selected, bool hot, bool pressed, COLORREF under);
+// The selection pill: 16 x 3 accent, rounded ends, centered on the bottom edge of r (2 px inside).
+void Fluent_DrawIndicator(HDC dc, const RECT& r, UINT dpi);
+// A slider (Windows 11): 4 px track, accent fill up to the thumb, a 20 px thumb with an accent dot
+// (bigger when hot). track = the whole width the thumb's center moves along, t = 0..1.
+void Fluent_DrawSlider(HDC dc, const RECT& track, UINT dpi, float t, bool hot, bool enabled);
+// a..b, t = 0..1
+COLORREF Fluent_Mix(COLORREF a, COLORREF b, float t);
 // A progress bar: 1 px track, 3 px rounded fill. pos 0..1000, or -1 for a segment that slides
 // (pass the time in ms as phase). fill = CLR_INVALID uses the accent color.
 void Fluent_DrawProgress(HDC dc, const RECT& r, UINT dpi, int pos, ULONGLONG phase, COLORREF fill = CLR_INVALID,
