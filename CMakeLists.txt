@@ -35,6 +35,7 @@ add_executable(Canivete WIN32
     src/trim.cpp
     src/ocr.cpp
     src/notice.cpp
+    src/recent.cpp
     src/updatedlg.cpp
     res/canivete.rc
     res/app.manifest

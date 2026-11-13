@@ -770,7 +770,7 @@ void OpenSaveWindow() {
                              W - pad - Px(100), H - pad - Px(32), Px(100), Px(32), R.save,
                              reinterpret_cast<HMENU>(IDC_DISCARD), g_hinst, nullptr);
     SendMessageW(d, WM_SETFONT, reinterpret_cast<WPARAM>(R.saveFont), FALSE);
-    HWND hint = CreateWindowExW(0, WC_STATICW, L"Saved to your screenshots folder and copied.",
+    HWND hint = CreateWindowExW(0, WC_STATICW, L"Saved and copied.",
                                 WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_ENDELLIPSIS, pad, H - pad - Px(26),
                                 W - 3 * pad - Px(100), Px(22), R.save, nullptr, g_hinst, nullptr);
     SendMessageW(hint, WM_SETFONT, reinterpret_cast<WPARAM>(R.saveFont), FALSE);

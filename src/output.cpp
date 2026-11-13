@@ -582,6 +582,29 @@ std::wstring ScreenshotsDir() {
     return dir;
 }
 
+namespace {
+std::wstring KnownDir(REFKNOWNFOLDERID id, const wchar_t* sub) {
+    PWSTR p = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) dir = std::wstring(p) + L"\\" + sub;
+    CoTaskMemFree(p);
+    return dir;
+}
+std::wstring Expanded(const std::wstring& s) {
+    wchar_t buf[MAX_PATH * 2];
+    ExpandEnvironmentStringsW(s.c_str(), buf, MAX_PATH * 2);
+    return buf;
+}
+}  // namespace
+
+std::wstring GifsDir() {
+    return g_settings.gifFolder.empty() ? KnownDir(FOLDERID_Pictures, L"GIFs") : Expanded(g_settings.gifFolder);
+}
+
+std::wstring VideosDir() {
+    return g_settings.videoFolder.empty() ? KnownDir(FOLDERID_Videos, L"Captures") : Expanded(g_settings.videoFolder);
+}
+
 bool WriteFileBytes(const std::wstring& path, const std::vector<BYTE>& data) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
@@ -733,7 +756,10 @@ void Output_EditDone(std::shared_ptr<CaptureResult> r, const std::wstring& path)
 std::wstring Output_NewPath(const CaptureResult& meta, const wchar_t* ext) {
     SYSTEMTIME t;
     GetLocalTime(&t);
-    const std::wstring base = ScreenshotsDir() + L"\\" + ExpandPattern(g_settings.fileName, meta, t);
+    const std::wstring e = ext;
+    auto endsWith = [&](const wchar_t* x) { return e.size() >= wcslen(x) && _wcsicmp(e.c_str() + e.size() - wcslen(x), x) == 0; };
+    const std::wstring dir = endsWith(L".gif") ? GifsDir() : endsWith(L".mp4") ? VideosDir() : ScreenshotsDir();
+    const std::wstring base = dir + L"\\" + ExpandPattern(g_settings.fileName, meta, t);
     SHCreateDirectoryExW(nullptr, base.substr(0, base.find_last_of(L'\\')).c_str(), nullptr);
     return UniquePath(base, ext);
 }

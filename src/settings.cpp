@@ -175,6 +175,8 @@ void LoadSettings() {
         if (!known) s.colorFormat = L"gray";
     }
     s.folder = Trim(ReadStr(L"Screenshot", L"Folder", L""));
+    s.gifFolder = Trim(ReadStr(L"Gif", L"Folder", L""));
+    s.videoFolder = Trim(ReadStr(L"Video", L"Folder", L""));
     s.fileName = Trim(ReadStr(L"Screenshot", L"FileName", L"%y-%mo-%d %h.%mi.%s"));
     if (s.fileName.empty()) s.fileName = L"%y-%mo-%d %h.%mi.%s";
     s.saveToFile = ReadBool(L"Screenshot", L"SaveToFile", true);
@@ -231,6 +233,8 @@ void SaveSettings(const Settings& s) {
     WriteStr(L"Hotkeys", L"PauseVideo", s.hkVideoPause);
     WriteStr(L"ColorPicker", L"CopyFormat", s.colorFormat);
     WriteStr(L"Screenshot", L"Folder", s.folder);
+    WriteStr(L"Gif", L"Folder", s.gifFolder);
+    WriteStr(L"Video", L"Folder", s.videoFolder);
     WriteStr(L"Screenshot", L"FileName", s.fileName);
     WriteStr(L"Screenshot", L"Format", s.format);
     WriteStr(L"Screenshot", L"JpegQuality", std::to_wstring(s.jpegQuality));

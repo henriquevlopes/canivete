@@ -44,6 +44,7 @@ struct Settings {
     bool features[kFeatCount] = {true, true, true, true, true, true, true, true};
     std::wstring hkRegion, hkWindow, hkFull, hkColor, hkGif, hkVideo, hkText;
     std::wstring folder;    // empty = Windows "Screenshots" folder
+    std::wstring gifFolder, videoFolder;  // empty = Pictures\GIFs and Videos\Captures
     std::wstring fileName;  // pattern with %tokens
     std::wstring fullScreen;  // "all" or "monitor"
     std::wstring format;      // "png" or "jpg"
@@ -311,6 +312,11 @@ std::vector<BYTE> EncodePng(const Image& img);
 std::vector<BYTE> EncodeJpeg(const Image& img, int quality);
 std::wstring PreviewFileName(const std::wstring& pattern);  // example name for the Settings window
 std::wstring ScreenshotsDir();
+std::wstring GifsDir();
+std::wstring VideosDir();
+
+// ---- recent.cpp: the little window of the latest screenshots, GIFs and videos (tray left-click) ----
+void Recent_Toggle();
 bool WriteFileBytes(const std::wstring& path, const std::vector<BYTE>& data);
 
 // ---- gif.cpp -------------------------------------------------------------------------------
