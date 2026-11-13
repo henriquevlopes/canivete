@@ -179,7 +179,8 @@ void Place() {
 RECT RowRect(int i) {
     RECT c;
     GetClientRect(R.hwnd, &c);
-    return RECT{0, HeadH() + i * RowH() - R.scroll, c.right, HeadH() + (i + 1) * RowH() - R.scroll};
+    const int right = c.right - (MaxScroll() > 0 ? Px(16) : 0);  // the scroll bar has its own strip
+    return RECT{0, HeadH() + i * RowH() - R.scroll, right, HeadH() + (i + 1) * RowH() - R.scroll};
 }
 
 RECT ButtonRect(int n) {
@@ -197,6 +198,7 @@ int HitTest(POINT p) {
         if (PtInRect(&r, p)) return 1000 + n;
     }
     if (p.y < HeadH() || p.y >= HeadH() + ListH()) return -1;
+    if (MaxScroll() > 0 && p.x >= SbTrack().left - Px(4)) return 2000;
     for (size_t i = 0; i < R.items.size(); ++i) {
         RECT r = RowRect(static_cast<int>(i));
         if (PtInRect(&r, p)) return static_cast<int>(i);
@@ -390,7 +392,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         int hit = HitTest(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (hit < 1000 && hit != down) hit = -1;
-        if (hit >= 1000) {
+        if (hit >= 1000 && hit < 2000) {
             Hide();
             OpenDir(hit == 1000 ? ScreenshotsDir() : hit == 1001 ? GifsDir() : VideosDir());
         } else if (hit >= 0 && hit < static_cast<int>(R.items.size())) {
@@ -401,8 +403,11 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SETCURSOR:
-        SetCursor(LoadCursorW(nullptr, R.hot >= 0 ? IDC_HAND : IDC_ARROW));
+        SetCursor(LoadCursorW(nullptr, (R.hot >= 0 && R.hot != 2000) ? IDC_HAND : IDC_ARROW));
         return TRUE;
+    case WM_PRINTCLIENT:
+        Paint(reinterpret_cast<HDC>(wp));
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
