@@ -495,6 +495,8 @@ void ToastShow(const CaptureResult& r, const std::wstring& path, bool copied) {
 
 }  // namespace
 
+bool Output_DragFile(const std::wstring& path) { return DragFile(path); }
+
 // ---- public --------------------------------------------------------------------------------
 
 // A saved GIF or video: the same corner toast, with the file's own thumbnail; drag it into a chat.

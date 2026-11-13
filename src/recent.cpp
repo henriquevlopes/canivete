@@ -20,7 +20,8 @@ namespace {
 
 constexpr wchar_t kClass[] = L"CaniveteRecent";
 constexpr UINT WM_R_THUMBS = WM_APP + 1;
-constexpr size_t kMaxRows = 8;
+constexpr size_t kMaxRows = 40;  // kept in the list
+constexpr int kVisibleRows = 8;
 
 struct Entry {
     std::wstring path, name, kind;
@@ -35,6 +36,12 @@ struct State {
     int hot = -1;  // 0..items-1 a row, 1000+n a folder button
     int gen = 0;
     ULONGLONG hiddenAt = 0;
+    int down = -1;      // row the left button went down on
+    POINT downAt{};
+    bool dragging = false, dragged = false;
+    int scroll = 0;       // pixels the list is scrolled
+    bool sbDrag = false;  // dragging the scroll bar
+    int sbGrab = 0;
 } R;
 
 int Px(int v) { return MulDiv(v, static_cast<int>(R.dpi), 96); }
@@ -42,6 +49,31 @@ int Px(int v) { return MulDiv(v, static_cast<int>(R.dpi), 96); }
 int RowH() { return Px(56); }
 int HeadH() { return Px(40); }
 int FootH() { return Px(48); }
+int VisRows() { return std::max<int>(1, std::min<int>(kVisibleRows, static_cast<int>(R.items.size()))); }
+int ListH() { return VisRows() * RowH(); }
+int ContentH() { return static_cast<int>(R.items.size()) * RowH(); }
+int MaxScroll() { return std::max(0, ContentH() - ListH()); }
+void SetScroll(int v) {
+    v = std::clamp(v, 0, MaxScroll());
+    if (v != R.scroll) {
+        R.scroll = v;
+        InvalidateRect(R.hwnd, nullptr, FALSE);
+    }
+}
+// The scroll bar's track (right edge of the list) and its thumb.
+RECT SbTrack() {
+    RECT c;
+    GetClientRect(R.hwnd, &c);
+    return RECT{c.right - Px(10), HeadH(), c.right - Px(2), HeadH() + ListH()};
+}
+RECT SbThumb() {
+    const RECT t = SbTrack();
+    const int th = t.bottom - t.top;
+    const int len = std::max(Px(28), th * ListH() / std::max(1, ContentH()));
+    const int ms = MaxScroll();
+    const int y = t.top + (ms ? (th - len) * R.scroll / ms : 0);
+    return RECT{t.left, y, t.right, y + len};
+}
 
 bool IsKind(const std::wstring& ext, std::wstring& kind) {
     if (ext == L".gif") kind = L"GIF";
@@ -139,8 +171,7 @@ void Place() {
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
     const int w = Px(380), m = Px(12);
-    const int rows = std::max<int>(1, static_cast<int>(R.items.size()));
-    const int h = HeadH() + rows * RowH() + FootH();
+    const int h = HeadH() + ListH() + FootH();
     const int x = std::min<int>(std::max<int>(pt.x - w / 2, mi.rcWork.left + m), mi.rcWork.right - w - m);
     SetWindowPos(R.hwnd, HWND_TOPMOST, x, mi.rcWork.bottom - h - m, w, h, SWP_SHOWWINDOW);
 }
@@ -148,7 +179,7 @@ void Place() {
 RECT RowRect(int i) {
     RECT c;
     GetClientRect(R.hwnd, &c);
-    return RECT{0, HeadH() + i * RowH(), c.right, HeadH() + (i + 1) * RowH()};
+    return RECT{0, HeadH() + i * RowH() - R.scroll, c.right, HeadH() + (i + 1) * RowH() - R.scroll};
 }
 
 RECT ButtonRect(int n) {
@@ -165,6 +196,7 @@ int HitTest(POINT p) {
         RECT r = ButtonRect(n);
         if (PtInRect(&r, p)) return 1000 + n;
     }
+    if (p.y < HeadH() || p.y >= HeadH() + ListH()) return -1;
     for (size_t i = 0; i < R.items.size(); ++i) {
         RECT r = RowRect(static_cast<int>(i));
         if (PtInRect(&r, p)) return static_cast<int>(i);
@@ -196,9 +228,12 @@ void Paint(HDC dc) {
         DrawTextW(mem, L"Nothing yet. Take a screenshot, GIF or video.", -1, &er,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
+    const int clip = SaveDC(mem);
+    IntersectClipRect(mem, 0, HeadH(), rc.right, HeadH() + ListH());
     for (size_t i = 0; i < R.items.size(); ++i) {
         const Entry& e = R.items[i];
         RECT row = RowRect(static_cast<int>(i));
+        if (row.bottom < HeadH() || row.top > HeadH() + ListH()) continue;
         if (R.hot == static_cast<int>(i)) {
             RECT hl = row;
             InflateRect(&hl, -Px(6), -Px(2));
@@ -230,6 +265,11 @@ void Paint(HDC dc) {
         const std::wstring sub = e.kind + L"  ·  " + Ago(e.when);
         DrawTextW(mem, sub.c_str(), -1, &n2, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
+    RestoreDC(mem, clip);
+    if (MaxScroll() > 0) {
+        const RECT th = SbThumb();
+        Fluent_RoundRect(mem, th, static_cast<float>(Px(4)), R.sbDrag || R.hot == 2000 ? p.text2 : p.textDis);
+    }
     const wchar_t* labels[3] = {L"Screenshots", L"GIFs", L"Videos"};
     for (int n = 0; n < 3; ++n)
         Fluent_DrawButton(mem, ButtonRect(n), R.dpi, labels[n], Fluent_Font(kTypeBody, R.dpi), false,
@@ -242,6 +282,7 @@ void Paint(HDC dc) {
 }
 
 void Hide() {
+    if (R.dragging) return;
     if (IsWindowVisible(R.hwnd)) {
         ShowWindow(R.hwnd, SW_HIDE);
         R.hiddenAt = GetTickCount64();
@@ -272,7 +313,55 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) Hide();
         return 0;
+    case WM_LBUTTONDOWN: {
+        const POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (MaxScroll() > 0 && p.x >= SbTrack().left - Px(4) && p.y >= HeadH() && p.y < HeadH() + ListH()) {
+            const RECT th = SbThumb();
+            if (p.y < th.top || p.y >= th.bottom) {  // click in the track: thumb jumps there
+                const RECT t = SbTrack();
+                const int len = th.bottom - th.top;
+                SetScroll(MulDiv(p.y - t.top - len / 2, MaxScroll(), std::max<int>(1, t.bottom - t.top - len)));
+            }
+            R.sbGrab = p.y - SbThumb().top;
+            R.sbDrag = true;
+            R.down = -1;
+            SetCapture(h);
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        const int hit = HitTest(p);
+        R.down = (hit >= 0 && hit < 1000) ? hit : -1;
+        R.downAt = p;
+        if (R.down >= 0) SetCapture(h);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        SetScroll(R.scroll - GET_WHEEL_DELTA_WPARAM(wp) * RowH() / WHEEL_DELTA);
+        return 0;
     case WM_MOUSEMOVE: {
+        if (R.sbDrag) {
+            const RECT t = SbTrack(), th = SbThumb();
+            const int len = th.bottom - th.top;
+            SetScroll(MulDiv(GET_Y_LPARAM(lp) - R.sbGrab - t.top, MaxScroll(), std::max<int>(1, t.bottom - t.top - len)));
+            return 0;
+        }
+        if (R.down >= 0 && (wp & MK_LBUTTON)) {
+            const int dx = GET_X_LPARAM(lp) - R.downAt.x, dy = GET_Y_LPARAM(lp) - R.downAt.y;
+            if (abs(dx) > GetSystemMetrics(SM_CXDRAG) || abs(dy) > GetSystemMetrics(SM_CYDRAG)) {
+                const int i = R.down;
+                R.down = -1;
+                ReleaseCapture();
+                if (i < static_cast<int>(R.items.size())) {
+                    const std::wstring path = R.items[i].path;
+                    R.dragging = true;
+                    Output_DragFile(path);
+                    R.dragging = false;
+                    R.dragged = true;
+                    Hide();
+                }
+                return 0;
+            }
+        }
         const int hot = HitTest(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (hot != R.hot) {
             R.hot = hot;
@@ -287,7 +376,20 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_LBUTTONUP: {
-        const int hit = HitTest(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        if (GetCapture() == h) ReleaseCapture();
+        if (R.sbDrag) {
+            R.sbDrag = false;
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        const int down = R.down;
+        R.down = -1;
+        if (R.dragged) {
+            R.dragged = false;
+            return 0;
+        }
+        int hit = HitTest(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        if (hit < 1000 && hit != down) hit = -1;
         if (hit >= 1000) {
             Hide();
             OpenDir(hit == 1000 ? ScreenshotsDir() : hit == 1001 ? GifsDir() : VideosDir());
@@ -335,6 +437,8 @@ void Recent_Toggle() {
         return;
     }
     R.hot = -1;
+    R.scroll = 0;
+    R.sbDrag = false;
     Reload();
     Place();
     SetForegroundWindow(R.hwnd);
