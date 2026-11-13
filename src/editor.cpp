@@ -35,7 +35,7 @@ constexpr wchar_t kEditorClass[] = L"CaniveteEditor";
 constexpr UINT_PTR kTimerStatus = 1;
 
 // Same order as kTools (the toolbar shows them in this order).
-enum class Tool { Select, Rect, Ellipse, Arrow, Line, Text, Number, Highlight, Pixelate, Blur, Crop };
+enum class Tool { Select, Rect, Ellipse, Arrow, Line, Pen, Text, Number, Highlight, Pixelate, Blur, Crop };
 struct ToolDef {
     Tool tool;
     UINT key;
@@ -45,6 +45,7 @@ const ToolDef kTools[] = {
     {Tool::Select, 'V', L"Select: click a shape to move, resize, recolor or delete it  (V)"},
     {Tool::Rect, 'R', L"Rectangle  (R)"},      {Tool::Ellipse, 'E', L"Ellipse  (E)"},
     {Tool::Arrow, 'A', L"Arrow  (A)"},         {Tool::Line, 'L', L"Line  (L)"},
+    {Tool::Pen, 'D', L"Pen: draw freehand; the wave button next to the sizes smooths the line  (D)"},
     {Tool::Text, 'T', L"Text  (T)"},           {Tool::Number, 'N', L"Numbered marker  (N)"},
     {Tool::Highlight, 'H', L"Highlighter  (H)"}, {Tool::Pixelate, 'P', L"Pixelate, hides details  (P)"},
     {Tool::Blur, 'G', L"Blur: softens what's under it; the size buttons set how much  (G)"},
@@ -65,9 +66,11 @@ struct Shape {
     std::wstring text;
     int number = 0;
     float scale = 1;  // text and markers: stretched by their corner handles
+    std::vector<G::PointF> pts;  // pen: the stroke (a, b = its bounding box)
+    bool smooth = false;         // pen: drawn as a smooth curve
 };
 
-enum class Item { Tool, Color, Size, Undo, Redo, Frame, Copy, Save, Alpha, NoBg, Upload, Done };
+enum class Item { Tool, Color, Size, Smooth, Undo, Redo, Frame, Copy, Save, Alpha, NoBg, Upload, Done };
 struct ItemRect {
     Item kind;
     int index;
@@ -142,6 +145,7 @@ struct Editor {
     std::vector<uint32_t> layer, layerDisp;  // background + shadow, premultiplied; and over a checkerboard
     std::vector<uint8_t> cornerCov;          // coverage of a round corner, radius x radius
     int color = 0, size = 1;
+    bool smooth = true;  // new pen strokes are smoothed
     bool drawing = false, typing = false;
     Shape live;
     int sel = -1;        // selected shape (handles shown), -1 = none
@@ -182,6 +186,44 @@ bool IsLight(COLORREF c) { return 0.2126 * GetRValue(c) + 0.7152 * GetGValue(c) 
 
 G::RectF Norm(G::PointF a, G::PointF b) {
     return G::RectF(std::min(a.X, b.X), std::min(a.Y, b.Y), std::fabs(b.X - a.X), std::fabs(b.Y - a.Y));
+}
+
+// Moves a shape (and a pen stroke's points) by dx, dy.
+void Shift(Shape& s, float dx, float dy) {
+    s.a = G::PointF(s.a.X + dx, s.a.Y + dy);
+    s.b = G::PointF(s.b.X + dx, s.b.Y + dy);
+    for (G::PointF& p : s.pts) p = G::PointF(p.X + dx, p.Y + dy);
+}
+
+// A pen stroke's bounding box, into a and b.
+void FitPen(Shape& s) {
+    if (s.pts.empty()) return;
+    float l = s.pts[0].X, t = s.pts[0].Y, r = l, b = t;
+    for (const G::PointF& p : s.pts) {
+        l = std::min(l, p.X);
+        r = std::max(r, p.X);
+        t = std::min(t, p.Y);
+        b = std::max(b, p.Y);
+    }
+    s.a = G::PointF(l, t);
+    s.b = G::PointF(r, b);
+}
+
+// Smooth stroke: thin out the jitter of the mouse, relax the points, the curve passes through them.
+std::vector<G::PointF> Relaxed(const std::vector<G::PointF>& in, float sc) {
+    std::vector<G::PointF> q;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (q.empty() || i + 1 == in.size() ||
+            std::hypot(in[i].X - q.back().X, in[i].Y - q.back().Y) >= 3 * sc)
+            q.push_back(in[i]);
+    }
+    for (int pass = 0; pass < 4; ++pass) {
+        auto n = q;
+        for (size_t i = 1; i + 1 < q.size(); ++i)
+            n[i] = G::PointF((q[i - 1].X + 2 * q[i].X + q[i + 1].X) / 4, (q[i - 1].Y + 2 * q[i].Y + q[i + 1].Y) / 4);
+        q = std::move(n);
+    }
+    return q;
 }
 
 // ---- drawing shapes ------------------------------------------------------------------------
@@ -271,6 +313,20 @@ void DrawShape(G::Graphics& g, const Shape& s, float sc, bool preview) {
         break;
     case Tool::Arrow:
         ArrowPath(g, s.a, s.b, w, GC(s.color));
+        break;
+    case Tool::Pen:
+        if (s.pts.size() == 1) {
+            G::SolidBrush dot(GC(s.color));
+            g.FillEllipse(&dot, s.pts[0].X - w / 2, s.pts[0].Y - w / 2, w, w);
+        } else if (s.pts.size() >= 2) {
+            if (s.smooth && s.pts.size() >= 3) {
+                const auto q = Relaxed(s.pts, sc);
+                if (q.size() >= 3) g.DrawCurve(&pen, q.data(), static_cast<INT>(q.size()), 0.5f);
+                else g.DrawLines(&pen, q.data(), static_cast<INT>(q.size()));
+            } else {
+                g.DrawLines(&pen, s.pts.data(), static_cast<INT>(s.pts.size()));
+            }
+        }
         break;
     case Tool::Text:
         DrawText(g, s, sc);
@@ -652,7 +708,8 @@ void Commit(Editor& e, const Shape& s) {
 // ---- selecting, moving and resizing shapes ----------------------------------------------------
 
 bool IsBox(Tool t) {
-    return t == Tool::Rect || t == Tool::Ellipse || t == Tool::Highlight || t == Tool::Pixelate || t == Tool::Blur;
+    return t == Tool::Rect || t == Tool::Ellipse || t == Tool::Highlight || t == Tool::Pixelate || t == Tool::Blur ||
+           t == Tool::Pen;  // (a pen stroke is resized like a box: its points are stretched)
 }
 bool IsLine(Tool t) { return t == Tool::Line || t == Tool::Arrow; }
 
@@ -722,6 +779,10 @@ bool HitShape(const Shape& s, float sc, G::PointF p, float tol) {
     case Tool::Line:
     case Tool::Arrow:
         return SegmentDistance(p, s.a, s.b) <= w + (s.tool == Tool::Arrow ? kLineW[s.size] * sc : 0);
+    case Tool::Pen:
+        for (size_t i = 0; i < s.pts.size(); ++i)
+            if (SegmentDistance(p, s.pts[i], s.pts[i + 1 < s.pts.size() ? i + 1 : i]) <= w) return true;
+        return false;
     default: {
         G::RectF rr = r;
         rr.Inflate(tol / 2, tol / 2);
@@ -773,8 +834,7 @@ void DragTo(Editor& e, G::PointF p, bool shift) {
     if (e.handle < 0) {  // move
         float dx = p.X - e.dragFrom.X, dy = p.Y - e.dragFrom.Y;
         if (shift) (std::fabs(dx) > std::fabs(dy) ? dy : dx) = 0;  // straight across or up/down
-        s.a = G::PointF(o.a.X + dx, o.a.Y + dy);
-        s.b = G::PointF(o.b.X + dx, o.b.Y + dy);
+        Shift(s, dx, dy);
     } else if (IsLine(s.tool)) {
         G::PointF& end = e.handle == 0 ? s.a : s.b;
         end = shift ? Constrain(s.tool, e.handle == 0 ? s.b : s.a, p) : p;
@@ -788,6 +848,12 @@ void DragTo(Editor& e, G::PointF p, bool shift) {
         if (h == 4 || h == 5 || h == 6) b = p.Y;
         s.a = G::PointF(l, t);
         s.b = G::PointF(rt, b);
+        if (s.tool == Tool::Pen) {  // stretch the stroke into the new box
+            for (G::PointF& q : s.pts) {
+                const float u = r.Width > 0.01f ? (q.X - r.X) / r.Width : 0.f, v = r.Height > 0.01f ? (q.Y - r.Y) / r.Height : 0.f;
+                q = G::PointF(l + u * (rt - l), t + v * (b - t));
+            }
+        }
     } else {  // text, marker: stretch from the opposite corner, keeping the shape
         const G::RectF rel = RelBox(o, e.sc);
         const G::PointF relCorner = BoxPoint(rel, (e.handle + 4) % 8);  // at scale 1, from the anchor
@@ -879,7 +945,7 @@ constexpr int kBtnW = 36, kBtnGap = 2, kSwatchW = 28, kSizeW = 30, kGroupGap = 1
 
 int ToolbarWidth(const Editor& e) {
     const int btn = e.Px(kBtnW + kBtnGap), sw = e.Px(kSwatchW), sep = e.Px(kGroupGap);
-    return e.Px(8) + kToolCount * btn + sep + kColorCount * sw + sep + 3 * e.Px(kSizeW) + sep + 2 * btn + sep + btn +
+    return e.Px(8) + kToolCount * btn + sep + kColorCount * sw + sep + 3 * e.Px(kSizeW) + sep + btn + sep + 2 * btn + sep + btn +
            sep + 5 * btn + e.Px(8) + e.Px(kDoneW) + e.Px(8);
 }
 
@@ -949,6 +1015,8 @@ void Layout(Editor& e) {
     for (int i = 0; i < kColorCount; ++i) add(Item::Color, i, sw);
     x += sep;
     for (int i = 0; i < 3; ++i) add(Item::Size, i, e.Px(kSizeW));
+    x += sep;
+    add(Item::Smooth, 0, btn, gap);
     x += sep;
     add(Item::Undo, 0, btn, gap);
     add(Item::Redo, 0, btn, gap);
@@ -1035,6 +1103,12 @@ void ToolIcon(Editor& e, G::Graphics& g, HDC dc, Tool t, const RECT& r) {
     case Tool::Line:
         g.DrawLine(&pen, cx - s, cy + s, cx + s, cy - s);
         break;
+    case Tool::Pen: {  // a loose scribble
+        const G::PointF sq[] = {{cx - s, cy + s * 0.5f}, {cx - s * 0.5f, cy - s * 0.7f}, {cx, cy + s * 0.3f},
+                                {cx + s * 0.5f, cy - s * 0.6f}, {cx + s, cy + s * 0.2f}};
+        g.DrawCurve(&pen, sq, 5, 0.5f);
+        break;
+    }
     case Tool::Text: {
         HGDIOBJ old = SelectObject(dc, e.bold);
         SetTextColor(dc, Pal().icon);
@@ -1120,6 +1194,7 @@ const wchar_t* Tip(const Editor& e, int i) {
     case Item::Tool: return kTools[it.index].tip;
     case Item::Color: return L"Color  (1 to 8); also changes the selected shape";
     case Item::Size: return L"Size: line width, text and markers  ([ and ], or the mouse wheel); also changes the selected shape";
+    case Item::Smooth: return L"Smooth pen lines into soft curves, on or off; also changes the selected pen line  (S)";
     case Item::Undo: return L"Undo  (Ctrl+Z)";
     case Item::Redo: return L"Redo  (Ctrl+Y)";
     case Item::Frame:
@@ -1463,6 +1538,7 @@ void Paint(Editor& e, HDC hdc) {
             const bool selected = (it.kind == Item::Tool && static_cast<int>(e.tool) == it.index) ||
                                   (it.kind == Item::Color && e.color == it.index) ||
                                   (it.kind == Item::Size && e.size == it.index) ||
+                                  (it.kind == Item::Smooth && e.smooth) ||
                                   (it.kind == Item::Frame && (e.fr.on || e.panel));
             if (it.kind == Item::Done) {  // the accent (primary) button
                 Fluent_DrawButton(b, r, e.dpi, L"Done", e.ui, true, i == e.hover, false, true, false);
@@ -1489,6 +1565,16 @@ void Paint(Editor& e, HDC hdc) {
                 const float d = static_cast<float>(e.Px(it.index == 0 ? 4 : it.index == 1 ? 8 : 13));
                 G::SolidBrush br(GC(Pal().icon));
                 g.FillEllipse(&br, cx - d / 2, cy - d / 2, d, d);
+                break;
+            }
+            case Item::Smooth: {  // a jagged line becoming a wave
+                const float s = static_cast<float>(e.Px(8));
+                G::Pen sp(GC(Pal().icon), static_cast<float>(e.Px(2)) * 0.8f);
+                sp.SetStartCap(G::LineCapRound);
+                sp.SetEndCap(G::LineCapRound);
+                const G::PointF w[] = {{cx - s, cy + s * 0.3f}, {cx - s * 0.5f, cy - s * 0.6f}, {cx, cy + s * 0.3f},
+                                       {cx + s * 0.5f, cy - s * 0.6f}, {cx + s, cy + s * 0.3f}};
+                g.DrawCurve(&sp, w, 5, 0.9f);
                 break;
             }
             case Item::Undo:
@@ -1712,10 +1798,7 @@ void ApplyCrop(Editor& e) {
         memcpy(&img->px[static_cast<size_t>(y) * w], &e.img->px[static_cast<size_t>(y + r.top) * e.img->w + r.left],
                static_cast<size_t>(w) * 4);
     const float dx = static_cast<float>(r.left), dy = static_cast<float>(r.top);
-    for (Shape& s : e.shapes) {
-        s.a = G::PointF(s.a.X - dx, s.a.Y - dy);
-        s.b = G::PointF(s.b.X - dx, s.b.Y - dy);
-    }
+    for (Shape& s : e.shapes) Shift(s, -dx, -dy);
     SetImage(e, std::move(img));
     Rebuild(e);
     Layout(e);
@@ -2032,6 +2115,12 @@ void SetSize(Editor& e, int index) {
     else ChangeSelected(e, [&](Shape& s) { s.size = e.size; });
 }
 
+void SetSmooth(Editor& e, bool on) {
+    e.smooth = on;
+    if (e.sel >= 0 && e.shapes[e.sel].tool == Tool::Pen) ChangeSelected(e, [&](Shape& s) { s.smooth = on; });
+    ShowStatus(e, on ? L"Pen: smooth lines on" : L"Pen: smooth lines off");
+}
+
 void CopyNow(Editor& e) {
     FinishText(e);
     Output_CopyImage(OutputImage(e));
@@ -2092,6 +2181,7 @@ void Click(Editor& e, const ItemRect& it) {
     case Item::Size:
         SetSize(e, it.index);
         break;
+    case Item::Smooth: SetSmooth(e, !e.smooth); break;
     case Item::Undo: Undo(e); break;
     case Item::Redo: Redo(e); break;
     case Item::Frame: ShowPanel(e, !e.panel); return;
@@ -2197,6 +2287,10 @@ void OnLButtonDown(Editor& e, int x, int y) {
     s.color = kColors[e.color];
     s.size = e.size;
     s.a = s.b = p;
+    if (e.tool == Tool::Pen) {
+        s.smooth = e.smooth;
+        s.pts.push_back(p);
+    }
     if (e.tool == Tool::Text) {
         if (wasTyping || !InImage(e, p)) return;  // a click outside the text just ends it
         s.a.Y -= kFontPx[e.size] * e.sc * 0.65f;  // the click marks the middle of the first line
@@ -2247,6 +2341,15 @@ void OnMouseMove(Editor& e, int x, int y, WPARAM keys) {
     }
     if (!e.drawing) return;
     G::PointF p = ToImage(e, x, y);
+    if (e.live.tool == Tool::Pen) {
+        const G::PointF& last = e.live.pts.back();
+        if (std::hypot(p.X - last.X, p.Y - last.Y) * e.zoom >= 1.5f) {
+            e.live.pts.push_back(p);
+            FitPen(e.live);
+        }
+        Redraw(e);
+        return;
+    }
     if (keys & MK_SHIFT) p = Constrain(e.live.tool, e.live.a, p);
     e.live.b = p;
     Redraw(e);
@@ -2271,6 +2374,12 @@ void OnLButtonUp(Editor& e) {
     if (!e.drawing) return;
     e.drawing = false;
     ReleaseCapture();
+    if (e.live.tool == Tool::Pen) {  // even a single click leaves a dot
+        FitPen(e.live);
+        Commit(e, e.live);
+        Redraw(e);
+        return;
+    }
     const float dx = std::fabs(e.live.b.X - e.live.a.X) * e.zoom, dy = std::fabs(e.live.b.Y - e.live.a.Y) * e.zoom;
     const bool line = e.live.tool == Tool::Line || e.live.tool == Tool::Arrow;
     if ((line && std::hypot(dx, dy) >= 4) || (!line && dx >= 3 && dy >= 3)) Commit(e, e.live);
@@ -2373,10 +2482,10 @@ void OnKey(Editor& e, UINT vk) {
         const float step = (shift ? 10.f : 1.f) * e.sc;  // nudge
         const float dx = vk == VK_LEFT ? -step : vk == VK_RIGHT ? step : 0;
         const float dy = vk == VK_UP ? -step : vk == VK_DOWN ? step : 0;
-        ChangeSelected(e, [&](Shape& s) {
-            s.a = G::PointF(s.a.X + dx, s.a.Y + dy);
-            s.b = G::PointF(s.b.X + dx, s.b.Y + dy);
-        });
+        ChangeSelected(e, [&](Shape& s) { Shift(s, dx, dy); });
+    } else if (vk == 'S') {
+        SetSmooth(e, !e.smooth);
+        return;
     } else if (vk == 'M') {
         MakeAlpha(e);
         return;
