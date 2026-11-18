@@ -1633,7 +1633,7 @@ void Paint(Editor& e, HDC hdc) {
     std::wstring left;
     if (const wchar_t* t = Tip(e, e.hover)) left = t;
     else if (!e.status.empty()) left = e.status;
-    else if (e.typing) left = L"Type your text. Enter finishes, Shift+Enter starts a new line, Esc cancels.";
+    else if (e.typing) left = L"Type your text. Enter starts a new line, Ctrl+Enter or a click outside finishes, Esc cancels.";
     else if (e.panel && e.pfocus >= 0)
         left = L"Frame: Tab or Up/Down = next setting, Left/Right = change it (Shift = faster), Space = switch or pick a "
                L"color.  Esc leaves the panel, F closes it.";
@@ -2253,6 +2253,13 @@ void OnLButtonDown(Editor& e, int x, int y) {
         return;
     }
     if (!e.typing) {
+        if (e.tool == Tool::Text) {  // clicking an existing text with the Text tool edits it
+            const int i = ShapeAt(e, p);
+            if (i >= 0 && e.shapes[i].tool == Tool::Text) {
+                EditText(e, i);
+                return;
+            }
+        }
         // Grab the selected shape's handle, or a shape to move.
         if (const int h = HandleAt(e, p); h >= 0) {
             StartDrag(e, e.sel, h, p);
@@ -2389,8 +2396,9 @@ void OnLButtonUp(Editor& e) {
 void OnChar(Editor& e, wchar_t c) {
     if (!e.typing) return;
     if (c == L'\r') {
-        if (GetKeyState(VK_SHIFT) < 0) e.live.text += L'\n';
-        else FinishText(e);
+        e.live.text += L'\n';  // Enter = new line; Ctrl+Enter or a click outside finishes
+    } else if (c == L'\n') {   // Ctrl+Enter
+        FinishText(e);
     } else if (c == L'\b') {
         if (!e.live.text.empty()) e.live.text.pop_back();
     } else if (c == 0x1B) {
