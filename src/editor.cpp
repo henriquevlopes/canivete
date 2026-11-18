@@ -150,6 +150,12 @@ struct Editor {
     Shape live;
     size_t caret = 0, anchor = 0;  // typing: caret index in live.text; a selection runs from anchor to caret
     bool selDrag = false;          // dragging the mouse to select text
+    struct TextSnap {
+        std::wstring t;
+        size_t c, a;
+    };
+    std::vector<TextSnap> tundo, tredo;  // undo/redo while typing (Ctrl+Z, Ctrl+Y)
+    bool lastTyped = false;              // the previous edit was a letter typed in a row
     int sel = -1;       // selected shape (handles shown), -1 = none
     int editText = -1;   // text shape being retyped (left out of `committed` meanwhile)
     bool dragging = false;  // moving or resizing the selected shape (left out of `committed` meanwhile)
@@ -319,6 +325,29 @@ size_t WordRight(const std::wstring& t, size_t i) {
     while (i < t.size() && IsWordCh(t[i])) ++i;
     while (i < t.size() && !IsWordCh(t[i])) ++i;
     return i;
+}
+
+// Call before an edit. Letters typed in a row share one undo step.
+void SaveTextUndo(Editor& e, bool typedLetter = false) {
+    if (!(typedLetter && e.lastTyped)) {
+        e.tundo.push_back({e.live.text, e.caret, e.anchor});
+        if (e.tundo.size() > 200) e.tundo.erase(e.tundo.begin());
+    }
+    e.tredo.clear();
+    e.lastTyped = typedLetter;
+}
+
+void TextUndoRedo(Editor& e, bool redo) {
+    auto& from = redo ? e.tredo : e.tundo;
+    auto& to = redo ? e.tundo : e.tredo;
+    if (from.empty()) return;
+    to.push_back({e.live.text, e.caret, e.anchor});
+    const Editor::TextSnap s = std::move(from.back());
+    from.pop_back();
+    e.live.text = s.t;
+    e.caret = s.c;
+    e.anchor = s.a;
+    e.lastTyped = false;
 }
 
 bool DeleteSel(Editor& e) {
@@ -1819,6 +1848,7 @@ void EditText(Editor& e, int i) {
     e.live = e.shapes[i];
     e.typing = true;
     e.caret = e.anchor = e.live.text.size();
+    e.tundo.clear(), e.tredo.clear(), e.lastTyped = false;
     e.sel = -1;
     Rebuild(e, i);
     Redraw(e);
@@ -2435,6 +2465,7 @@ void OnLButtonDown(Editor& e, int x, int y, bool dbl = false) {
         e.live = s;
         e.typing = true;
         e.caret = e.anchor = 0;
+        e.tundo.clear(), e.tredo.clear(), e.lastTyped = false;
         Redraw(e);
         return;
     }
@@ -2537,6 +2568,16 @@ void OnLButtonUp(Editor& e) {
 
 void OnChar(Editor& e, wchar_t c) {
     if (!e.typing) return;
+    if (c == 0x1A || c == 0x19) {  // Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z redoes)
+        TextUndoRedo(e, c == 0x19 || GetKeyState(VK_SHIFT) < 0);
+        Redraw(e);
+        return;
+    }
+    if (c == L'\r' || c == L'\b' || c == 0x7F || c == 0x18 || c == 0x16 || c >= 32) {
+        const bool letter = c >= 32 && c != 0x7F && c != L' ';
+        if (c != 0x18 && c != 0x16 && c != L'\b' && c != 0x7F) SaveTextUndo(e, letter);
+        else SaveTextUndo(e);
+    }
     if (c == L'\r') {
         InsertText(e, L"\n");  // Enter = new line; Ctrl+Enter or a click outside finishes
     } else if (c == L'\n') {   // Ctrl+Enter
@@ -2613,6 +2654,7 @@ void TypingKey(Editor& e, UINT vk, bool ctrl, bool shift) {
         break;
     }
     case VK_DELETE:
+        SaveTextUndo(e);
         if (!DeleteSel(e)) {
             const size_t end = ctrl ? WordRight(t, c) : std::min(c + 1, t.size());
             e.live.text.erase(c, end - c);
