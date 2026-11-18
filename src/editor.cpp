@@ -148,7 +148,9 @@ struct Editor {
     bool smooth = true;  // new pen strokes are smoothed
     bool drawing = false, typing = false;
     Shape live;
-    int sel = -1;        // selected shape (handles shown), -1 = none
+    size_t caret = 0, anchor = 0;  // typing: caret index in live.text; a selection runs from anchor to caret
+    bool selDrag = false;          // dragging the mouse to select text
+    int sel = -1;       // selected shape (handles shown), -1 = none
     int editText = -1;   // text shape being retyped (left out of `committed` meanwhile)
     bool dragging = false;  // moving or resizing the selected shape (left out of `committed` meanwhile)
     int handle = -1;     // which handle is dragged, -1 = the whole shape
@@ -261,6 +263,101 @@ G::FontFamily& TextFamily() {
 float LineSpacing(float em) {
     G::FontFamily& f = TextFamily();
     return em * f.GetLineSpacing(G::FontStyleBold) / f.GetEmHeight(G::FontStyleBold);
+}
+
+// ---- text editing: caret, selection, clipboard ----------------------------------------------
+
+size_t LineStart(const std::wstring& t, size_t i) { return i == 0 ? 0 : t.rfind(L'\n', i - 1) + 1; }  // npos + 1 = 0
+size_t LineEnd(const std::wstring& t, size_t i) {
+    const size_t n = t.find(L'\n', i);
+    return n == std::wstring::npos ? t.size() : n;
+}
+
+// Left edge (image units) of text index i within the live text.
+float CaretX(const Editor& e, size_t i) {
+    const float em = kFontPx[e.live.size] * e.sc * e.live.scale;
+    const std::wstring pre = e.live.text.substr(LineStart(e.live.text, i), i - LineStart(e.live.text, i));
+    G::RectF box;
+    HDC dc = GetDC(nullptr);
+    {
+        G::Graphics g(dc);
+        G::Font font(&TextFamily(), em, G::FontStyleBold, G::UnitPixel);
+        g.MeasureString(pre.c_str(), -1, &font, G::PointF(0, 0), TypoFormat(), &box);
+    }
+    ReleaseDC(nullptr, dc);
+    return e.live.a.X + (pre.empty() ? 0.f : box.Width) + em * 0.08f;
+}
+
+int CaretLine(const Editor& e, size_t i) {
+    return static_cast<int>(std::count(e.live.text.begin(), e.live.text.begin() + i, L'\n'));
+}
+
+// Text index nearest to image point p.
+size_t CaretFromPoint(const Editor& e, G::PointF p) {
+    const float ls = LineSpacing(kFontPx[e.live.size] * e.sc * e.live.scale);
+    const int lines = 1 + static_cast<int>(std::count(e.live.text.begin(), e.live.text.end(), L'\n'));
+    const int line = std::clamp(static_cast<int>(std::floor((p.Y - e.live.a.Y) / ls)), 0, lines - 1);
+    size_t s = 0;
+    for (int k = 0; k < line; ++k) s = e.live.text.find(L'\n', s) + 1;
+    const size_t en = LineEnd(e.live.text, s);
+    size_t best = s;
+    float bd = 1e30f;
+    for (size_t k = s; k <= en; ++k) {
+        const float d = std::fabs(CaretX(e, k) - p.X);
+        if (d < bd) bd = d, best = k;
+    }
+    return best;
+}
+
+bool IsWordCh(wchar_t c) { return c != L' ' && c != L'\n' && c != L'\t'; }
+size_t WordLeft(const std::wstring& t, size_t i) {
+    while (i > 0 && !IsWordCh(t[i - 1])) --i;
+    while (i > 0 && IsWordCh(t[i - 1])) --i;
+    return i;
+}
+size_t WordRight(const std::wstring& t, size_t i) {
+    while (i < t.size() && IsWordCh(t[i])) ++i;
+    while (i < t.size() && !IsWordCh(t[i])) ++i;
+    return i;
+}
+
+bool DeleteSel(Editor& e) {
+    if (e.caret == e.anchor) return false;
+    const size_t lo = std::min(e.caret, e.anchor), hi = std::max(e.caret, e.anchor);
+    e.live.text.erase(lo, hi - lo);
+    e.caret = e.anchor = lo;
+    return true;
+}
+
+void InsertText(Editor& e, const std::wstring& s) {
+    DeleteSel(e);
+    e.live.text.insert(e.caret, s);
+    e.caret = e.anchor = e.caret + s.size();
+}
+
+std::wstring SelectedText(const Editor& e) {
+    const size_t lo = std::min(e.caret, e.anchor), hi = std::max(e.caret, e.anchor);
+    return e.live.text.substr(lo, hi - lo);
+}
+
+void CopyToClipboard(HWND hwnd, const std::wstring& text) {
+    std::wstring w;
+    for (wchar_t c : text) {
+        if (c == L'\n') w += L'\r';
+        w += c;
+    }
+    if (!OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t))) {
+        if (auto* p = static_cast<wchar_t*>(GlobalLock(h))) {
+            memcpy(p, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(h);
+            SetClipboardData(CF_UNICODETEXT, h);
+        } else {
+            GlobalFree(h);
+        }
+    }
+    CloseClipboard();
 }
 
 void DrawText(G::Graphics& g, const Shape& s, float sc) {
@@ -1503,17 +1600,27 @@ void Paint(Editor& e, HDC hdc) {
         }
         if (e.typing) {  // caret and a light frame around the text
             const float em = kFontPx[e.live.size] * e.sc * e.live.scale, ls = LineSpacing(em);
-            const size_t nl = e.live.text.find_last_of(L'\n');
-            const std::wstring last = nl == std::wstring::npos ? e.live.text : e.live.text.substr(nl + 1);
-            const int lines = 1 + static_cast<int>(std::count(e.live.text.begin(), e.live.text.end(), L'\n'));
-            G::Font font(&TextFamily(), em, G::FontStyleBold, G::UnitPixel);
-            G::RectF box;
-            g.MeasureString(last.c_str(), -1, &font, G::PointF(0, 0), TypoFormat(), &box);
-            const float x = e.live.a.X + box.Width + em * 0.08f, y = e.live.a.Y + (lines - 1) * ls;
-            G::Pen caret(G::Color(255, 255, 255, 255), std::max(1.5f, em * 0.07f));
-            G::Pen caretDark(G::Color(255, 0, 0, 0), std::max(1.5f, em * 0.07f) + 2 / e.zoom);
-            g.DrawLine(&caretDark, x, y + em * 0.1f, x, y + em * 1.25f);
-            g.DrawLine(&caret, x, y + em * 0.1f, x, y + em * 1.25f);
+            if (e.caret != e.anchor) {  // selection: one highlight bar per line
+                const size_t lo = std::min(e.caret, e.anchor), hi = std::max(e.caret, e.anchor);
+                G::SolidBrush hl(G::Color(120, 60, 140, 255));
+                for (size_t s = LineStart(e.live.text, lo);;) {
+                    const size_t en = LineEnd(e.live.text, s);
+                    const size_t sa = std::max(lo, s), sb = std::min(hi, en);
+                    const float y = e.live.a.Y + CaretLine(e, s) * ls;
+                    const bool brk = hi > en;  // the line break is selected too: small stub at the line end
+                    if (sa < sb || (brk && lo <= en))
+                        g.FillRectangle(&hl, CaretX(e, sa), y + em * 0.05f,
+                                        (sa < sb ? CaretX(e, sb) - CaretX(e, sa) : 0.f) + (brk ? em * 0.25f : 0.f), em * 1.25f);
+                    if (en >= hi || en >= e.live.text.size()) break;
+                    s = en + 1;
+                }
+            } else {
+                const float x = CaretX(e, e.caret), y = e.live.a.Y + CaretLine(e, e.caret) * ls;
+                G::Pen caret(G::Color(255, 255, 255, 255), std::max(1.5f, em * 0.07f));
+                G::Pen caretDark(G::Color(255, 0, 0, 0), std::max(1.5f, em * 0.07f) + 2 / e.zoom);
+                g.DrawLine(&caretDark, x, y + em * 0.1f, x, y + em * 1.25f);
+                g.DrawLine(&caret, x, y + em * 0.1f, x, y + em * 1.25f);
+            }
         }
     }
     if (e.tool == Tool::Crop && (e.cropBox || e.cropDrag == 1)) PaintCrop(e, b);
@@ -1633,7 +1740,7 @@ void Paint(Editor& e, HDC hdc) {
     std::wstring left;
     if (const wchar_t* t = Tip(e, e.hover)) left = t;
     else if (!e.status.empty()) left = e.status;
-    else if (e.typing) left = L"Type your text. Enter starts a new line, Ctrl+Enter or a click outside finishes, Esc cancels.";
+    else if (e.typing) left = L"Type your text. Enter = new line, arrows/Home/End move, Shift selects, Ctrl+Enter or a click outside finishes, Esc cancels.";
     else if (e.panel && e.pfocus >= 0)
         left = L"Frame: Tab or Up/Down = next setting, Left/Right = change it (Shift = faster), Space = switch or pick a "
                L"color.  Esc leaves the panel, F closes it.";
@@ -1711,6 +1818,7 @@ void EditText(Editor& e, int i) {
     e.editText = i;
     e.live = e.shapes[i];
     e.typing = true;
+    e.caret = e.anchor = e.live.text.size();
     e.sel = -1;
     Rebuild(e, i);
     Redraw(e);
@@ -2233,7 +2341,7 @@ void EndPan(Editor& e) {
     if (GetCapture() == e.hwnd) ReleaseCapture();
 }
 
-void OnLButtonDown(Editor& e, int x, int y) {
+void OnLButtonDown(Editor& e, int x, int y, bool dbl = false) {
     if (const int i = HitItem(e, x, y); i >= 0) {
         Click(e, e.items[i]);
         return;
@@ -2251,6 +2359,29 @@ void OnLButtonDown(Editor& e, int x, int y) {
         CropDown(e, p);
         Redraw(e);
         return;
+    }
+    if (e.typing) {  // a click inside the text being typed moves the caret (drag selects, double-click = word)
+        const float em = kFontPx[e.live.size] * e.sc * e.live.scale, ls = LineSpacing(em);
+        const int lines = 1 + static_cast<int>(std::count(e.live.text.begin(), e.live.text.end(), L'\n'));
+        const float w = e.live.text.empty() ? 0.f : Bounds(e.live, e.sc).Width;
+        if (p.X >= e.live.a.X - em * 0.5f && p.X <= e.live.a.X + w + em * 0.5f && p.Y >= e.live.a.Y - ls * 0.2f &&
+            p.Y <= e.live.a.Y + lines * ls) {
+            const size_t c = CaretFromPoint(e, p);
+            if (dbl) {
+                size_t lo = c, hi = c;
+                while (lo > 0 && IsWordCh(e.live.text[lo - 1])) --lo;
+                while (hi < e.live.text.size() && IsWordCh(e.live.text[hi])) ++hi;
+                e.anchor = lo;
+                e.caret = hi;
+            } else {
+                e.caret = c;
+                if (GetKeyState(VK_SHIFT) >= 0) e.anchor = c;
+                e.selDrag = true;
+                SetCapture(e.hwnd);
+            }
+            Redraw(e);
+            return;
+        }
     }
     if (!e.typing) {
         if (e.tool == Tool::Text) {  // clicking an existing text with the Text tool edits it
@@ -2303,6 +2434,7 @@ void OnLButtonDown(Editor& e, int x, int y) {
         s.a.Y -= kFontPx[e.size] * e.sc * 0.65f;  // the click marks the middle of the first line
         e.live = s;
         e.typing = true;
+        e.caret = e.anchor = 0;
         Redraw(e);
         return;
     }
@@ -2325,6 +2457,11 @@ void OnMouseMove(Editor& e, int x, int y, WPARAM keys) {
         Redraw(e);
         TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, e.hwnd, 0};
         TrackMouseEvent(&t);
+    }
+    if (e.selDrag) {
+        e.caret = CaretFromPoint(e, ToImage(e, x, y));
+        Redraw(e);
+        return;
     }
     if (e.panning) {
         e.origin = {e.panOrigin.x + x - e.panFrom.x, e.panOrigin.y + y - e.panFrom.y};
@@ -2363,6 +2500,11 @@ void OnMouseMove(Editor& e, int x, int y, WPARAM keys) {
 }
 
 void OnLButtonUp(Editor& e) {
+    if (e.selDrag) {
+        e.selDrag = false;
+        if (GetCapture() == e.hwnd) ReleaseCapture();
+        return;
+    }
     if (e.pdrag >= 0) {
         PanelUp(e);
         Redraw(e);
@@ -2396,33 +2538,101 @@ void OnLButtonUp(Editor& e) {
 void OnChar(Editor& e, wchar_t c) {
     if (!e.typing) return;
     if (c == L'\r') {
-        e.live.text += L'\n';  // Enter = new line; Ctrl+Enter or a click outside finishes
+        InsertText(e, L"\n");  // Enter = new line; Ctrl+Enter or a click outside finishes
     } else if (c == L'\n') {   // Ctrl+Enter
         FinishText(e);
+        return;
     } else if (c == L'\b') {
-        if (!e.live.text.empty()) e.live.text.pop_back();
+        if (!DeleteSel(e) && e.caret > 0) {
+            e.live.text.erase(e.caret - 1, 1);
+            e.anchor = --e.caret;
+        }
+    } else if (c == 0x7F) {  // Ctrl+Backspace: delete the word before the caret
+        if (!DeleteSel(e)) {
+            const size_t w = WordLeft(e.live.text, e.caret);
+            e.live.text.erase(w, e.caret - w);
+            e.anchor = e.caret = w;
+        }
     } else if (c == 0x1B) {
         CancelText(e);
+        return;
+    } else if (c == 0x01) {  // Ctrl+A
+        e.anchor = 0;
+        e.caret = e.live.text.size();
+    } else if (c == 0x03 || c == 0x18) {  // Ctrl+C, Ctrl+X
+        if (e.caret != e.anchor) {
+            CopyToClipboard(e.hwnd, SelectedText(e));
+            if (c == 0x18) DeleteSel(e);
+        }
     } else if (c == 0x16) {  // Ctrl+V: paste text
         if (OpenClipboard(e.hwnd)) {
+            std::wstring in;
             if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
                 if (const auto* t = static_cast<const wchar_t*>(GlobalLock(h))) {
                     for (const wchar_t* p = t; *p; ++p)
-                        if (*p != L'\r') e.live.text += *p;
+                        if (*p != L'\r') in += *p;
                     GlobalUnlock(h);
                 }
             }
             CloseClipboard();
+            if (!in.empty()) InsertText(e, in);
         }
     } else if (c >= 32) {
-        e.live.text += c;
+        InsertText(e, std::wstring(1, c));
     }
+    Redraw(e);
+}
+
+// Keys while typing: caret movement, selection (Shift), word jumps (Ctrl), Delete.
+void TypingKey(Editor& e, UINT vk, bool ctrl, bool shift) {
+    const std::wstring& t = e.live.text;
+    size_t c = e.caret;
+    const bool hasSel = e.caret != e.anchor;
+    const size_t lo = std::min(e.caret, e.anchor), hi = std::max(e.caret, e.anchor);
+    switch (vk) {
+    case VK_LEFT:
+        c = (!shift && hasSel) ? lo : (ctrl ? WordLeft(t, c) : (c > 0 ? c - 1 : 0));
+        break;
+    case VK_RIGHT:
+        c = (!shift && hasSel) ? hi : (ctrl ? WordRight(t, c) : std::min(c + 1, t.size()));
+        break;
+    case VK_HOME:
+        c = ctrl ? 0 : LineStart(t, c);
+        break;
+    case VK_END:
+        c = ctrl ? t.size() : LineEnd(t, c);
+        break;
+    case VK_UP:
+    case VK_DOWN: {
+        const float ls = LineSpacing(kFontPx[e.live.size] * e.sc * e.live.scale);
+        const int line = CaretLine(e, c);
+        const float y = e.live.a.Y + (line + (vk == VK_UP ? -1 : 1) + 0.5f) * ls;
+        if (vk == VK_UP && line == 0) c = 0;
+        else if (vk == VK_DOWN && LineEnd(t, c) >= t.size()) c = t.size();
+        else c = CaretFromPoint(e, G::PointF(CaretX(e, c), y));
+        break;
+    }
+    case VK_DELETE:
+        if (!DeleteSel(e)) {
+            const size_t end = ctrl ? WordRight(t, c) : std::min(c + 1, t.size());
+            e.live.text.erase(c, end - c);
+        }
+        Redraw(e);
+        return;
+    default:
+        return;
+    }
+    e.caret = c;
+    if (!shift) e.anchor = c;
     Redraw(e);
 }
 
 void OnKey(Editor& e, UINT vk) {
     const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
-    if (e.typing) return;  // keys arrive as WM_CHAR
+    if (e.typing) {  // letters arrive as WM_CHAR; caret keys are handled here
+        TypingKey(e, vk, ctrl, shift);
+        return;
+    }
     if (!ctrl && PanelKey(e, vk, shift)) return;
     const bool arrow = vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN;
     if (e.tool == Tool::Crop && !e.cropDrag) {
@@ -2714,7 +2924,7 @@ LRESULT CALLBACK EditorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
         }
-        OnLButtonDown(e, x, y);
+        OnLButtonDown(e, x, y, true);
         return 0;
     }
     case WM_MOUSEMOVE:
