@@ -1365,9 +1365,13 @@ void CopyFirst(const std::wstring& file) {
     Tray_Notify(L"Image copied", name + L"  (" + std::to_wstring(w) + L" × " + std::to_wstring(h) + L")");
 }
 
-// Combine: the images in Explorer's name order, side by side (or one above the other), each at its
-// own size and centred across the row; gaps are see-through when any image is, else white. Saved
-// next to the first as PNG (JPG when every image is a JPG), copied, and shown in the preview.
+// Combine: the images in Explorer's name order, side by side (or one above the other). Nothing is
+// stretched. When the sizes differ, the gap next to a smaller image is filled with that image's own
+// background: the colour of its edge facing the gap, when that edge is one plain colour (screenshots,
+// cut-outs, product shots). When any such edge is not plain (a photo), a seam would show, so the
+// bigger images are scaled down instead, keeping their proportions, to the smallest one's height
+// (width when stacked): no gaps at all. Saved next to the first as PNG (JPG when every image is a
+// JPG), copied, and shown in the preview.
 struct JoinDone {
     std::wstring path, error;
     Image img;
@@ -1393,7 +1397,71 @@ HRESULT LoadForJoin(IWICImagingFactory* f, const std::wstring& file, Image& img)
     img.h = static_cast<int>(h);
     img.alpha = alpha;
     img.px.resize(static_cast<size_t>(w) * h);
-    return bgra->CopyPixels(nullptr, w * 4, static_cast<UINT>(img.px.size() * 4), reinterpret_cast<BYTE*>(img.px.data()));
+    hr = bgra->CopyPixels(nullptr, w * 4, static_cast<UINT>(img.px.size() * 4), reinterpret_cast<BYTE*>(img.px.data()));
+    if (!alpha)
+        for (uint32_t& p : img.px) p |= 0xFF000000u;  // opaque: alpha set, so pixels and edge colours compare alike
+    return hr;
+}
+
+// The plain colour of one edge (row `at`, or column `at` when `column`), looking two pixels deep.
+// ok = false when under 97 % of those pixels are within a small step of one colour (JPG noise passes).
+struct EdgeColor {
+    bool ok = false;
+    uint32_t c = 0;
+};
+EdgeColor EdgeOf(const Image& im, bool column, int at, int inward) {
+    std::vector<uint32_t> px;
+    const int n = column ? im.h : im.w;
+    for (int k = 0; k < 2; ++k) {
+        const int line = std::clamp(at + k * inward, 0, (column ? im.w : im.h) - 1);
+        for (int i = 0; i < n; ++i)
+            px.push_back(column ? im.px[static_cast<size_t>(i) * im.w + line] : im.px[static_cast<size_t>(line) * im.w + i]);
+    }
+    auto close = [](uint32_t a, uint32_t b) {
+        for (int s = 0; s < 32; s += 8)
+            if (std::abs(static_cast<int>((a >> s) & 255) - static_cast<int>((b >> s) & 255)) > 16) return false;
+        return true;
+    };
+    EdgeColor best;
+    size_t bestCount = 0;
+    for (const uint32_t cand : {px.front(), px[n / 2], px[n - 1], px[n + n / 4]}) {
+        size_t count = 0;
+        uint64_t sum[4] = {};
+        for (const uint32_t p : px)
+            if (close(p, cand)) {
+                ++count;
+                for (int s = 0; s < 4; ++s) sum[s] += (p >> (s * 8)) & 255;
+            }
+        if (count > bestCount) {
+            bestCount = count;
+            best.c = 0;
+            for (int s = 0; s < 4; ++s) best.c |= static_cast<uint32_t>((sum[s] + count / 2) / count) << (s * 8);
+        }
+    }
+    best.ok = bestCount * 100 >= px.size() * 97;
+    return best;
+}
+
+// Scaled to w x h with WIC's Fant filter (good for shrinking), through premultiplied alpha so
+// see-through edges don't get dark fringes.
+HRESULT ScaleImage(IWICImagingFactory* f, Image& im, int w, int h) {
+    ComPtr<IWICBitmap> src;
+    ComPtr<IWICBitmapSource> pre, back;
+    ComPtr<IWICBitmapScaler> sc;
+    HRESULT hr = f->CreateBitmapFromMemory(im.w, im.h, GUID_WICPixelFormat32bppBGRA, im.w * 4,
+                                           static_cast<UINT>(im.px.size() * 4), reinterpret_cast<BYTE*>(im.px.data()), &src);
+    if (SUCCEEDED(hr)) hr = WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, src.Get(), &pre);
+    if (SUCCEEDED(hr)) hr = f->CreateBitmapScaler(&sc);
+    if (SUCCEEDED(hr)) hr = sc->Initialize(pre.Get(), w, h, WICBitmapInterpolationModeFant);
+    if (SUCCEEDED(hr)) hr = WICConvertBitmapSource(GUID_WICPixelFormat32bppBGRA, sc.Get(), &back);
+    std::vector<uint32_t> px(static_cast<size_t>(w) * h);
+    if (SUCCEEDED(hr))
+        hr = back->CopyPixels(nullptr, w * 4, static_cast<UINT>(px.size() * 4), reinterpret_cast<BYTE*>(px.data()));
+    if (FAILED(hr)) return hr;
+    im.px = std::move(px);
+    im.w = w;
+    im.h = h;
+    return S_OK;
 }
 
 void JoinFiles(std::vector<std::wstring> files, bool vertical, HWND notify) {
@@ -1404,7 +1472,6 @@ void JoinFiles(std::vector<std::wstring> files, bool vertical, HWND notify) {
         HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
         std::vector<Image> imgs(files.size());
         bool alpha = false, allJpg = true;
-        uint64_t W = 0, H = 0;
         for (size_t i = 0; i < files.size() && SUCCEEDED(hr); ++i) {
             hr = LoadForJoin(f.Get(), files[i], imgs[i]);
             if (FAILED(hr)) {
@@ -1414,14 +1481,39 @@ void JoinFiles(std::vector<std::wstring> files, bool vertical, HWND notify) {
             alpha |= imgs[i].alpha;
             const std::wstring e = Lower(Ext(files[i]));
             allJpg &= e == L".jpg" || e == L".jpeg";
-            if (vertical) {
-                W = std::max<uint64_t>(W, imgs[i].w);
-                H += imgs[i].h;
-            } else {
-                W += imgs[i].w;
-                H = std::max<uint64_t>(H, imgs[i].h);
-            }
         }
+        // "Across" = the side that must match: height side by side, width when stacked.
+        auto across = [&](const Image& im) { return vertical ? im.w : im.h; };
+        auto along = [&](const Image& im) { return vertical ? im.h : im.w; };
+        int maxA = 0, minA = INT_MAX;
+        for (const Image& im : imgs) {
+            maxA = std::max(maxA, across(im));
+            minA = std::min(minA, across(im));
+        }
+        // Each smaller image's two gap colours (before and after it, across).
+        std::vector<std::pair<EdgeColor, EdgeColor>> fill(imgs.size());
+        bool pad = true;
+        if (SUCCEEDED(hr))
+            for (size_t i = 0; i < imgs.size() && pad; ++i) {
+                const Image& im = imgs[i];
+                if (across(im) == maxA) continue;
+                fill[i] = {EdgeOf(im, vertical, 0, 1), EdgeOf(im, vertical, across(im) - 1, -1)};
+                pad = fill[i].first.ok && fill[i].second.ok;
+            }
+        if (SUCCEEDED(hr) && !pad) {
+            Log(L"Combine: an edge isn't one plain colour, scaling to %d px %s", minA, vertical ? L"wide" : L"high");
+            for (Image& im : imgs) {
+                if (FAILED(hr)) break;
+                if (across(im) == minA) continue;
+                const int a = std::max(1, static_cast<int>(std::lround(static_cast<double>(along(im)) * minA / across(im))));
+                hr = vertical ? ScaleImage(f.Get(), im, minA, a) : ScaleImage(f.Get(), im, a, minA);
+                if (FAILED(hr)) done->error = L"Couldn't scale the images: " + HrText(hr);
+            }
+            maxA = minA;
+        }
+        uint64_t total = 0;
+        for (const Image& im : imgs) total += along(im);
+        const uint64_t W = vertical ? maxA : total, H = vertical ? total : maxA;
         if (SUCCEEDED(hr) && (W * H > (1ull << 28) || W > 65535 || H > 65535)) {
             hr = E_OUTOFMEMORY;
             done->error = L"The combined picture would be too big.";
@@ -1431,19 +1523,24 @@ void JoinFiles(std::vector<std::wstring> files, bool vertical, HWND notify) {
             out.w = static_cast<int>(W);
             out.h = static_cast<int>(H);
             out.alpha = alpha;
-            out.px.assign(static_cast<size_t>(W) * H, alpha ? 0u : 0xFFFFFFu);
+            out.px.assign(static_cast<size_t>(W) * H, 0xFFFFFFFFu);
+            auto put = [&](int alongPos, int acrossPos, uint32_t c) {
+                out.px[vertical ? static_cast<size_t>(alongPos) * out.w + acrossPos
+                                : static_cast<size_t>(acrossPos) * out.w + alongPos] = c;
+            };
             int at = 0;
-            for (Image& im : imgs) {
-                const int x0 = vertical ? (out.w - im.w) / 2 : at, y0 = vertical ? at : (out.h - im.h) / 2;
-                for (int y = 0; y < im.h; ++y) {
-                    uint32_t* d = &out.px[static_cast<size_t>(y0 + y) * out.w + x0];
-                    const uint32_t* s = &im.px[static_cast<size_t>(y) * im.w];
-                    if (alpha && !im.alpha)
-                        for (int x = 0; x < im.w; ++x) d[x] = s[x] | 0xFF000000u;
-                    else
-                        std::copy(s, s + im.w, d);
-                }
-                at += vertical ? im.h : im.w;
+            for (size_t i = 0; i < imgs.size(); ++i) {
+                Image& im = imgs[i];
+                const int off = (maxA - across(im)) / 2;  // centred across
+                if (across(im) != maxA)
+                    for (int l = 0; l < along(im); ++l) {
+                        for (int a = 0; a < off; ++a) put(at + l, a, fill[i].first.c);
+                        for (int a = off + across(im); a < maxA; ++a) put(at + l, a, fill[i].second.c);
+                    }
+                const int x0 = vertical ? off : at, y0 = vertical ? at : off;
+                for (int y = 0; y < im.h; ++y)
+                    std::copy_n(&im.px[static_cast<size_t>(y) * im.w], im.w, &out.px[static_cast<size_t>(y0 + y) * out.w + x0]);
+                at += along(im);
                 im.px = {};
             }
             const std::wstring& first = files[0];
