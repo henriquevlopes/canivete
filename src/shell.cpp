@@ -37,7 +37,7 @@ const wchar_t* const kOldKeys[] = {
     L"Software\\Classes\\*\\shell\\CaniveteRename",
     L"Software\\Classes\\Directory\\shell\\CaniveteRename",
 };
-constexpr wchar_t kMenuVersion[] = L"|4";  // bump when the entries change, so they are written again
+constexpr wchar_t kMenuVersion[] = L"|5";  // bump when the entries change, so they are written again
 struct MenuEntry {
     const wchar_t* path;    // under the menu's shell key
     const wchar_t* text;
@@ -53,12 +53,13 @@ const MenuEntry kMenu[] = {
     {L"2convert", L"Convert to", nullptr, false},
     {L"2convert\\shell\\1jpg", L"JPG", L"jpg", false},
     {L"2convert\\shell\\2png", L"PNG", L"png", false},
-    {L"2convert\\shell\\3tif", L"TIFF", L"tif", false},
+    // TIFF (tif) and "Flip left to right" (fliph) left the menu for Combine (16-entry limit); --do still runs them.
     {L"3rotate", L"Rotate", nullptr, false},
     {L"3rotate\\shell\\1right", L"Turn right  (90° clockwise)", L"right", false},
     {L"3rotate\\shell\\2left", L"Turn left  (90° counter-clockwise)", L"left", false},
-    {L"3rotate\\shell\\4fliph", L"Flip left to right", L"fliph", true},
     // "Flip top to bottom" (flipv) left the menu for Remove background (16-entry limit); --do flipv still works.
+    {L"3xjoinh", L"Combine side by side", L"joinh", true},
+    {L"3yjoinv", L"Combine one above the other", L"joinv", false},
     {L"4nobg", L"Remove background", L"nobg", true},
     {L"5copy", L"Copy to clipboard", L"copy", false},
     {L"6rename", L"Rename…", L"rename", true},

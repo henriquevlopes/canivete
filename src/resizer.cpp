@@ -31,6 +31,9 @@ namespace {
 constexpr wchar_t kClass[] = L"CaniveteResizer";
 constexpr UINT WM_RS_PROGRESS = WM_APP + 30;
 constexpr UINT WM_RS_FINISHED = WM_APP + 31;
+constexpr UINT WM_RS_JOINED = WM_APP + 32;  // lParam = new JoinDone (Combine finished)
+struct JoinDone;
+void Joined(JoinDone* raw);
 constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 constexpr DWORD kExStyle = WS_EX_CONTROLPARENT | WS_EX_ACCEPTFILES;
 // Layout in 96-DPI pixels.
@@ -1308,6 +1311,10 @@ LRESULT CALLBACK QuickProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    if (msg == WM_RS_JOINED) {
+        Joined(reinterpret_cast<JoinDone*>(lp));
+        return 0;
+    }
     return DefWindowProcW(h, msg, wp, lp);
 }
 
@@ -1358,6 +1365,121 @@ void CopyFirst(const std::wstring& file) {
     Tray_Notify(L"Image copied", name + L"  (" + std::to_wstring(w) + L" × " + std::to_wstring(h) + L")");
 }
 
+// Combine: the images in Explorer's name order, side by side (or one above the other), each at its
+// own size and centred across the row; gaps are see-through when any image is, else white. Saved
+// next to the first as PNG (JPG when every image is a JPG), copied, and shown in the preview.
+struct JoinDone {
+    std::wstring path, error;
+    Image img;
+};
+
+HRESULT LoadForJoin(IWICImagingFactory* f, const std::wstring& file, Image& img) {
+    ComPtr<IWICBitmap> bmp;
+    ComPtr<IWICMetadataBlockReader> meta;
+    ComPtr<IWICBitmapSource> bgra;
+    GUID fmt{};
+    bool alpha = false, skipped = false;
+    UINT orient = 1, w = 0, h = 0;
+    Options o;
+    o.percent = true;
+    o.w = 100;
+    HRESULT hr = Prepare(f, file, o, bmp, fmt, alpha, skipped, meta, orient);
+    if (SUCCEEDED(hr)) hr = WICConvertBitmapSource(alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat32bppBGR,
+                                                   bmp.Get(), &bgra);
+    if (SUCCEEDED(hr)) hr = bgra->GetSize(&w, &h);
+    if (SUCCEEDED(hr) && static_cast<uint64_t>(w) * h > (1ull << 28)) hr = E_OUTOFMEMORY;
+    if (FAILED(hr)) return hr;
+    img.w = static_cast<int>(w);
+    img.h = static_cast<int>(h);
+    img.alpha = alpha;
+    img.px.resize(static_cast<size_t>(w) * h);
+    return bgra->CopyPixels(nullptr, w * 4, static_cast<UINT>(img.px.size() * 4), reinterpret_cast<BYTE*>(img.px.data()));
+}
+
+void JoinFiles(std::vector<std::wstring> files, bool vertical, HWND notify) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto done = std::make_unique<JoinDone>();
+    {
+        ComPtr<IWICImagingFactory> f;
+        HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
+        std::vector<Image> imgs(files.size());
+        bool alpha = false, allJpg = true;
+        uint64_t W = 0, H = 0;
+        for (size_t i = 0; i < files.size() && SUCCEEDED(hr); ++i) {
+            hr = LoadForJoin(f.Get(), files[i], imgs[i]);
+            if (FAILED(hr)) {
+                done->error = files[i].substr(files[i].find_last_of(L"\\/") + 1) + L": " + HrText(hr);
+                break;
+            }
+            alpha |= imgs[i].alpha;
+            const std::wstring e = Lower(Ext(files[i]));
+            allJpg &= e == L".jpg" || e == L".jpeg";
+            if (vertical) {
+                W = std::max<uint64_t>(W, imgs[i].w);
+                H += imgs[i].h;
+            } else {
+                W += imgs[i].w;
+                H = std::max<uint64_t>(H, imgs[i].h);
+            }
+        }
+        if (SUCCEEDED(hr) && (W * H > (1ull << 28) || W > 65535 || H > 65535)) {
+            hr = E_OUTOFMEMORY;
+            done->error = L"The combined picture would be too big.";
+        }
+        if (SUCCEEDED(hr)) {
+            Image& out = done->img;
+            out.w = static_cast<int>(W);
+            out.h = static_cast<int>(H);
+            out.alpha = alpha;
+            out.px.assign(static_cast<size_t>(W) * H, alpha ? 0u : 0xFFFFFFu);
+            int at = 0;
+            for (Image& im : imgs) {
+                const int x0 = vertical ? (out.w - im.w) / 2 : at, y0 = vertical ? at : (out.h - im.h) / 2;
+                for (int y = 0; y < im.h; ++y) {
+                    uint32_t* d = &out.px[static_cast<size_t>(y0 + y) * out.w + x0];
+                    const uint32_t* s = &im.px[static_cast<size_t>(y) * im.w];
+                    if (alpha && !im.alpha)
+                        for (int x = 0; x < im.w; ++x) d[x] = s[x] | 0xFF000000u;
+                    else
+                        std::copy(s, s + im.w, d);
+                }
+                at += vertical ? im.h : im.w;
+                im.px = {};
+            }
+            const std::wstring& first = files[0];
+            const size_t dot = first.find_last_of(L'.');
+            const std::wstring base = first.substr(0, dot) + (vertical ? L" (stacked)" : L" (side by side)");
+            const bool jpg = allJpg && !alpha;
+            done->path = ReservePath(base, jpg ? L".jpg" : L".png");
+            const std::vector<BYTE> data =
+                jpg ? EncodeJpeg(out, std::max(IniInt(L"JpegQuality", 90), 95)) : EncodePng(out);
+            if (!done->path.empty()) DeleteFileW(done->path.c_str());  // reserved empty; WriteFileBytes makes it anew
+            if (done->path.empty() || data.empty() || !WriteFileBytes(done->path, data)) {
+                if (!done->path.empty()) DeleteFileW(done->path.c_str());
+                done->path.clear();
+                done->error = L"Couldn't save next to " + first.substr(first.find_last_of(L"\\/") + 1) + L".";
+            }
+        }
+    }
+    CoUninitialize();
+    if (!PostMessageW(notify, WM_RS_JOINED, 0, reinterpret_cast<LPARAM>(done.get()))) return;
+    done.release();
+}
+
+void Joined(JoinDone* raw) {
+    const std::unique_ptr<JoinDone> d(raw);
+    if (d->path.empty()) {
+        Log(L"Combine failed: %s", d->error.c_str());
+        Tray_Notify(L"Couldn't combine the images", d->error);
+        return;
+    }
+    Output_CopyImage(d->img);
+    const std::wstring name = d->path.substr(d->path.find_last_of(L"\\/") + 1);
+    Log(L"Combined images: %s (%dx%d)", d->path.c_str(), d->img.w, d->img.h);
+    Output_ShowFile(d->path, L"Images combined, saved and copied",
+                    name + L"  (" + std::to_wstring(d->img.w) + L" × " + std::to_wstring(d->img.h) + L")");
+}
+
 }  // namespace
 
 void Resizer_Quick(const std::wstring& action, const std::vector<std::wstring>& paths) {
@@ -1381,6 +1503,17 @@ void Resizer_Quick(const std::wstring& action, const std::vector<std::wstring>& 
     }
     if (a == L"nobg") {
         Rmbg_Files(files);
+        return;
+    }
+    if (a == L"joinh" || a == L"joinv") {
+        if (files.size() < 2) {
+            Tray_Notify(L"Select two or more images", L"Then right-click them and choose Combine again.");
+            return;
+        }
+        std::sort(files.begin(), files.end(),
+                  [](const std::wstring& x, const std::wstring& y) { return StrCmpLogicalW(x.c_str(), y.c_str()) < 0; });
+        Log(L"Quick action %s: %zu images", a.c_str(), files.size());
+        std::thread(JoinFiles, files, a == L"joinv", QuickWindow()).detach();
         return;
     }
 

@@ -25,7 +25,7 @@ Updates: a green dot appears on the tray icon when a new version is ready. Right
 - **Screen recording**: GIF and MP4, with sound and a keys-and-clicks overlay.
 - **Extract text** (OCR): select an area, the text is copied.
 - **Color picker** with a magnifier.
-- **Image tools**: resize, remove background (offline), bulk rename.
+- **Image tools**: resize, combine side by side or stacked, remove background (offline), bulk rename.
 - **Uploads** to Google Drive or Amazon S3, link copied.
 - **Computer maintenance**: updates, cleanup, startup apps, installed apps, health.
 
