@@ -102,14 +102,19 @@ struct Encoded {
     bool done = false, ok = false;
 };
 
+// The save window's choices: the three presets, then one made to fit in a Discord message.
+constexpr int kDiscord = kGifPresetCount;
+constexpr int kChoices = kGifPresetCount + 1;
+constexpr uint64_t kDiscordBytes = 19'500'000;  // Discord's free limit is 20 MB (since August 2026)
+
 struct State {
     std::unique_ptr<Recording> rec;
     HWND bar = nullptr, save = nullptr;
     HWND borders[4]{};
     HFONT barFont = nullptr, barBody = nullptr, saveFont = nullptr, bigFont = nullptr;
     std::atomic<bool> cancelEncode{false};
-    std::thread encoders[kGifPresetCount];
-    Encoded enc[kGifPresetCount];
+    std::thread encoders[kChoices];
+    Encoded enc[kChoices];
     int def = 1;  // preset Enter takes
     double scale = 1;
     HWND trim = nullptr;               // the save window's timeline
@@ -478,8 +483,12 @@ void CopyFileToClipboard(const std::wstring& path) {
 // The save window serves both GIFs and videos; these pick the right list of choices.
 static_assert(kGifPresetCount == kVideoPresetCount, "the save window has one button per choice");
 bool SavingVideo() { return R.rec && R.rec->video; }
-const wchar_t* PresetKey(int i) { return SavingVideo() ? kVideoPresets[i].key : kGifPresets[i].key; }
-const wchar_t* PresetTitle(int i) { return SavingVideo() ? kVideoPresets[i].title : kGifPresets[i].title; }
+const wchar_t* PresetKey(int i) {
+    return i == kDiscord ? L"discord" : SavingVideo() ? kVideoPresets[i].key : kGifPresets[i].key;
+}
+const wchar_t* PresetTitle(int i) {
+    return i == kDiscord ? L"For Discord" : SavingVideo() ? kVideoPresets[i].title : kGifPresets[i].title;
+}
 
 bool Trimmed() { return R.rec && (R.trimFrom > 0 || R.trimTo < R.rec->durationMs); }
 
@@ -491,6 +500,14 @@ VideoPreset VideoChoice(int i) {
 }
 
 std::wstring Note(int i) {
+    if (i == kDiscord) {
+        std::wstring s = L"a video under 20 MB, plays right in the chat";
+        const Encoded& e = R.enc[i];
+        if (!e.done) s += L"   ·   making it…";
+        else if (!e.ok) s += L"   ·   failed";
+        else s += L"   ·   " + SizeText(e.size);
+        return s;
+    }
     std::wstring s = SavingVideo() ? kVideoPresets[i].note : kGifPresets[i].note;
     if (SavingVideo() && !kVideoPresets[i].quality && Trimmed()) s = L"made again at high quality";
     if (SavingVideo()) {  // the real picture size, which depends on the recording
@@ -545,14 +562,44 @@ void StartEncoders() {
     HWND notify = R.save;
     const bool trimmed = Trimmed();
     const uint32_t from = R.trimFrom, to = R.trimTo >= rec.durationMs ? UINT32_MAX : R.trimTo;
-    for (int i = 0; i < kGifPresetCount; ++i) {
+    for (int i = 0; i < kChoices; ++i) {
         R.enc[i] = {};
         UpdateButton(i);
     }
     if (trimmed) Log(L"Trim: %u to %u ms of %u", R.trimFrom, R.trimTo, rec.durationMs);
+    const LONGLONG from100 = static_cast<LONGLONG>(from) * 10000;
+    const LONGLONG to100 = to == UINT32_MAX ? LLONG_MAX : static_cast<LONGLONG>(to) * 10000;
+    // For Discord: a video at the bitrate that fills the size limit; made again a little lower if it ends up over.
+    R.enc[kDiscord].path = file.substr(0, file.size() - 4) + L"-discord.mp4";
+    R.encoders[kDiscord] = std::thread([file, notify, from, to, from100, to100, video = rec.video,
+                                        lenMs = R.trimTo - R.trimFrom] {
+        Encoded& e = R.enc[kDiscord];
+        const ULONGLONG t0 = GetTickCount64();
+        std::wstring err;
+        const int audioKbps = video ? 96 : 0;
+        const double secs = std::max(1.0, lenMs / 1000.0);
+        int kbps = std::clamp(static_cast<int>(kDiscordBytes * 8 * 0.93 / secs / 1000) - audioKbps, 150, 8000);
+        for (int attempt = 0; attempt < 3 && !R.cancelEncode; ++attempt) {
+            if (video) {
+                VideoPreset dp{L"discord", L"", L"", 100, 70, 96, kbps};
+                e.ok = Mp4_Shrink(file, dp, e.path, R.cancelEncode, err, from100, to100);
+            } else {
+                e.ok = Gif_ToMp4(file, e.path, kbps, R.cancelEncode, err, from, to);
+            }
+            e.size = e.ok ? FileSize(e.path) : 0;
+            if (!e.ok || e.size <= kDiscordBytes) break;
+            kbps = std::max(100, static_cast<int>(kbps * 0.9 * kDiscordBytes / e.size));
+            e.ok = false;
+            err = L"still over the limit";
+        }
+        e.ms = GetTickCount64() - t0;
+        if (!R.cancelEncode)
+            Log(L"Discord: %s in %llu ms (%d kbps)%s%s", SizeText(e.size).c_str(), e.ms, kbps, e.ok ? L"" : L", failed: ",
+                err.c_str());
+        e.done = true;
+        PostMessageW(notify, WM_GIF_ENCODED, kDiscord, 0);
+    });
     if (rec.video) {
-        const LONGLONG from100 = static_cast<LONGLONG>(from) * 10000;
-        const LONGLONG to100 = to == UINT32_MAX ? LLONG_MAX : static_cast<LONGLONG>(to) * 10000;
         for (int i = 0; i < kVideoPresetCount; ++i) {
             const VideoPreset vp = VideoChoice(i);
             if (!vp.quality) {  // the recording as it is
@@ -602,7 +649,7 @@ void StartEncoders() {
 void SaveChoice(int i) {
     Encoded& e = R.enc[i];
     if (!e.done || !e.ok || !R.rec) return;
-    const bool video = R.rec->video;
+    const bool video = R.rec->video || i == kDiscord;
     // Stop the other encoders first: a video's "as recorded" choice is the file they are reading.
     R.cancelEncode = true;
     for (std::thread& t : R.encoders)
@@ -613,14 +660,14 @@ void SaveChoice(int i) {
         if (TestMode()) Log(L"%s", msg.c_str());
         else MessageBoxW(R.save, msg.c_str(), L"Canivete", MB_ICONWARNING);
         // The ones not finished yet were stopped: show which are still there to pick.
-        for (int k = 0; k < kGifPresetCount; ++k)
+        for (int k = 0; k < kChoices; ++k)
             if (!R.enc[k].done || !FileSize(R.enc[k].path)) R.enc[k].ok = false, R.enc[k].done = true, UpdateButton(k);
         return;
     }
     e.path.clear();  // moved: nothing left to clean up
     CopyFileToClipboard(path);
-    SaveSettingValue(video ? L"Video" : L"Gif", L"Preset", PresetKey(i));
-    (video ? g_settings.videoPreset : g_settings.gifPreset) = PresetKey(i);
+    SaveSettingValue(R.rec->video ? L"Video" : L"Gif", L"Preset", PresetKey(i));
+    (R.rec->video ? g_settings.videoPreset : g_settings.gifPreset) = PresetKey(i);
     std::wstring what = SizeText(e.size);
     if (video) {
         const unsigned secs = (R.trimTo - R.trimFrom + 500) / 1000;
@@ -652,7 +699,7 @@ void Discard() {
 LRESULT CALLBACK SaveProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_GIF_ENCODED:
-        if (wp < kGifPresetCount) UpdateButton(static_cast<int>(wp));
+        if (wp < kChoices) UpdateButton(static_cast<int>(wp));
         return 0;
     case WM_ERASEBKGND: {
         RECT rc;
@@ -670,7 +717,7 @@ LRESULT CALLBACK SaveProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (id >= IDC_PRESET0 && id < IDC_PRESET0 + kGifPresetCount) SaveChoice(id - IDC_PRESET0);
+        if (id >= IDC_PRESET0 && id < IDC_PRESET0 + kChoices) SaveChoice(id - IDC_PRESET0);
         else if (id == IDOK) SaveChoice(R.def);
         else if (id == IDC_DISCARD || id == IDCANCEL) Discard();
         else if (id == IDC_UPLOADTOO && HIWORD(wp) == BN_CLICKED) {  // remembered for next time
@@ -709,7 +756,7 @@ void OpenSaveWindow() {
     R.scale = dpi / 96.0;
     const int W = Px(500), pad = Px(16), btnH = Px(58), trimH = Px(214);
     const bool canUpload = Upload_Ready();
-    const int H = pad + Px(24) + Px(8) + kGifPresetCount * (btnH + Px(6)) + (canUpload ? Px(30) : 0) + Px(8) +
+    const int H = pad + Px(24) + Px(8) + kChoices * (btnH + Px(6)) + (canUpload ? Px(30) : 0) + Px(8) +
                   trimH + Px(12) + Px(32) + pad;
     RECT wr{0, 0, W, H};
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU, ex = 0;  // a normal Windows 11 title bar
@@ -720,7 +767,7 @@ void OpenSaveWindow() {
     // Enter takes the choice made last time.
     const std::wstring& last = rec.video ? g_settings.videoPreset : g_settings.gifPreset;
     R.def = 1;
-    for (int i = 0; i < kGifPresetCount; ++i)
+    for (int i = 0; i < kChoices; ++i)
         if (last == PresetKey(i)) R.def = i;
     R.save = CreateWindowExW(ex, kSaveClass, rec.video ? L"Save video" : L"Save GIF", style, x, y, ww, wh, nullptr,
                              nullptr, g_hinst, nullptr);
@@ -733,7 +780,7 @@ void OpenSaveWindow() {
                              R.save, reinterpret_cast<HMENU>(IDC_INFO), g_hinst, nullptr);
     SendMessageW(t, WM_SETFONT, reinterpret_cast<WPARAM>(R.bigFont), FALSE);
     int by = pad + Px(32);
-    for (int i = 0; i < kGifPresetCount; ++i) {
+    for (int i = 0; i < kChoices; ++i) {
         HWND b = CreateWindowExW(0, WC_BUTTONW, PresetTitle(i),
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED |
                                      (i == R.def ? BS_DEFCOMMANDLINK : BS_COMMANDLINK),

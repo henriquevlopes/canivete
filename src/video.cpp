@@ -15,7 +15,9 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <mutex>
+#include <thread>
 
 using Microsoft::WRL::ComPtr;
 
@@ -88,6 +90,7 @@ struct Mp4Writer::Impl {
     std::wstring path;
     int W = 0, H = 0, fps = 30;
     int quality = 70, audioKbps = 192;
+    int kbps = 0;  // > 0: this exact bitrate (a size to stay under), no quality mode
     LONGLONG last = -1;
     bool hw = true;
     bool mfStarted = false;
@@ -144,7 +147,7 @@ static bool TryOpen(Mp4Writer::Impl& p, bool hw, bool quality, std::wstring& inf
     MFCreateMediaType(&out);
     out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    out->SetUINT32(MF_MT_AVG_BITRATE, Bitrate(p.W, p.H, p.fps, p.quality));
+    out->SetUINT32(MF_MT_AVG_BITRATE, (p.kbps > 0 ? static_cast<UINT32>(p.kbps) * 1000 : Bitrate(p.W, p.H, p.fps, p.quality)));
     out->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
     MFSetAttributeSize(out.Get(), MF_MT_FRAME_SIZE, p.W, p.H);
@@ -174,7 +177,7 @@ static bool TryOpen(Mp4Writer::Impl& p, bool hw, bool quality, std::wstring& inf
     if (p.audio && !AddAudio(p)) return false;
     if (FAILED(p.w->BeginWriting())) return false;
 
-    std::wstring mode = L"bitrate " + std::to_wstring(Bitrate(p.W, p.H, p.fps, p.quality) / 1000) + L" kbps";
+    std::wstring mode = L"bitrate " + std::to_wstring((p.kbps > 0 ? static_cast<UINT32>(p.kbps) * 1000 : Bitrate(p.W, p.H, p.fps, p.quality)) / 1000) + L" kbps";
     ComPtr<ICodecAPI> api;
     if (SUCCEEDED(p.w->GetServiceForStream(p.stream, GUID_NULL, IID_PPV_ARGS(&api))) && api) {
         VARIANT v;
@@ -190,10 +193,11 @@ static bool TryOpen(Mp4Writer::Impl& p, bool hw, bool quality, std::wstring& inf
 }
 
 bool Mp4Writer::Open(const std::wstring& path, int w, int h, int fps, bool audio, std::wstring& info, int quality,
-                     int audioKbps) {
+                     int audioKbps, int kbps) {
     Impl& p = *p_;
     if (w < 2 || h < 2 || (w & 1) || (h & 1)) return false;
     p.quality = std::clamp(quality, 1, 100);
+    p.kbps = std::max(0, kbps);
     p.audioKbps = audioKbps <= 96 ? 96 : audioKbps <= 128 ? 128 : audioKbps <= 160 ? 160 : 192;
     if (!p.mfStarted) {
         if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return false;
@@ -209,7 +213,7 @@ bool Mp4Writer::Open(const std::wstring& path, int w, int h, int fps, bool audio
         p.audio = a;
         for (bool hw : {true, false})
             for (bool q : {true, false})
-                if (TryOpen(p, hw, q, info)) return true;
+                if (!(q && p.kbps) && TryOpen(p, hw, q, info)) return true;
         if (!audio) break;
     }
     p.w.Reset();
@@ -308,10 +312,11 @@ bool Mp4_IsBusy(uint64_t bytes, uint32_t ms, int w, int h) {
 namespace {
 
 // Shrinks a BGRX picture by averaging the source pixels under each target pixel.
-void Downscale(const BYTE* src, LONG pitch, int sw, int sh, uint32_t* dst, int dw, int dh) {
+void Downscale(const BYTE* src, LONG pitch, int sw, int sh, uint32_t* dst, int dw, int dh, int yBegin = 0,
+               int yEnd = INT32_MAX) {
     std::vector<int> x0(static_cast<size_t>(dw) + 1);
     for (int x = 0; x <= dw; ++x) x0[x] = static_cast<int>(static_cast<int64_t>(x) * sw / dw);
-    for (int y = 0; y < dh; ++y) {
+    for (int y = yBegin; y < std::min(dh, yEnd); ++y) {
         const int ya = static_cast<int>(static_cast<int64_t>(y) * sh / dh);
         const int yb = std::max(ya + 1, static_cast<int>(static_cast<int64_t>(y + 1) * sh / dh));
         for (int x = 0; x < dw; ++x) {
@@ -350,6 +355,28 @@ void Mp4_ShrinkSize(int w, int h, int percent, bool busy, int& outW, int& outH) 
     f = std::max(f, std::min(1.0, 640.0 / std::max(1, std::max(w, h))));  // never below 640 on the long side
     outW = f >= 1.0 ? w : std::max(16, static_cast<int>(std::lround(w * f)) & ~1);
     outH = f >= 1.0 ? h : std::max(16, static_cast<int>(std::lround(h * f)) & ~1);
+}
+
+void Mp4_FitSize(int w, int h, int fps, int kbps, int& outW, int& outH) {
+    // About 0.07 bits per pixel keeps moving pictures clean; fewer pixels when the bitrate is low.
+    const double room = kbps * 1000.0 / (std::max(1, fps) * 0.07);
+    double f = std::min(1.0, std::sqrt(room / std::max(1.0, static_cast<double>(w) * h)));
+    f = std::max(f, std::min(1.0, 640.0 / std::max(1, std::max(w, h))));  // never below 640 on the long side
+    outW = std::max(16, static_cast<int>(w * f)) & ~1;
+    outH = std::max(16, static_cast<int>(h * f)) & ~1;
+}
+
+void Mp4_Downscale(const uint32_t* src, int sw, int sh, uint32_t* dst, int dw, int dh) {
+    // A band of rows per thread (a few: the GIFs are being made at the same time).
+    const int n = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 5, 1, 4);
+    std::thread t[4];
+    for (int i = 1; i < n; ++i)
+        t[i] = std::thread([=] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            Downscale(reinterpret_cast<const BYTE*>(src), sw * 4, sw, sh, dst, dw, dh, dh * i / n, dh * (i + 1) / n);
+        });
+    Downscale(reinterpret_cast<const BYTE*>(src), sw * 4, sw, sh, dst, dw, dh, 0, dh / n);
+    for (int i = 1; i < n; ++i) t[i].join();
 }
 
 // from / to (100 ns) trim the video: frames are kept by their time (to the frame), sound to the
@@ -444,11 +471,12 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
             PropVariantClear(&v);
         }
         int ow = W, oh = H;
-        Mp4_ShrinkSize(W, H, vp.percent, busy, ow, oh);
+        if (vp.videoKbps > 0) Mp4_FitSize(W, H, fps, vp.videoKbps, ow, oh);
+        else Mp4_ShrinkSize(W, H, vp.percent, busy, ow, oh);
 
         Mp4Writer w;
         std::wstring info;
-        if (!w.Open(outPath, ow, oh, fps, sound, info, vp.quality ? vp.quality : 70, vp.audioKbps)) {
+        if (!w.Open(outPath, ow, oh, fps, sound, info, vp.quality ? vp.quality : 70, vp.audioKbps, vp.videoKbps)) {
             err = L"no encoder";
             return false;
         }

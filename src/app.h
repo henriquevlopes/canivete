@@ -350,6 +350,10 @@ private:
 // fromMs / toMs: only that part of the recording (trim), in recording time.
 bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::wstring& outPath,
                 const std::atomic<bool>& cancel, std::wstring& err, uint32_t fromMs = 0, uint32_t toMs = UINT32_MAX);
+// For Discord: the GIF recording as an MP4 at kbps (picture made smaller to suit), no sound.
+bool Gif_ToMp4(const std::wstring& recording, const std::wstring& outPath, int kbps, const std::atomic<bool>& cancel,
+               std::wstring& err, uint32_t fromMs = 0, uint32_t toMs = UINT32_MAX);
+int Gif_BenchFile(const std::wstring& recording, const std::wstring& outDir, int discordKbps = 0);  // headless: every preset, timed
 
 // ---- video.cpp -----------------------------------------------------------------------------
 // MP4 (H.264) writer. Width and height must be even. Frames are BGRX, top-down.
@@ -360,8 +364,9 @@ public:
     ~Mp4Writer();
     // audio: add a sound track (fed with Audio). info: the encoder used.
     // quality: the encoder's 1-100 quality (or a bitrate scaled to it); audioKbps: AAC bitrate.
+    // kbps > 0: that video bitrate instead of a quality (to stay under a file size).
     bool Open(const std::wstring& path, int width, int height, int fps, bool audio, std::wstring& info,
-              int quality = 70, int audioKbps = 192);
+              int quality = 70, int audioKbps = 192, int kbps = 0);
     bool Frame(LONGLONG time100ns, const uint32_t* px);
     bool Audio(LONGLONG time100ns, const int16_t* frames, UINT32 count);  // 48 kHz stereo 16-bit
     bool HasAudio() const;
@@ -379,6 +384,7 @@ struct VideoPreset {
     int percent;           // picture size, % of the recorded one (100 = as recorded)
     int quality;           // encoder quality 1-100 (0 = keep the recording, no re-encode)
     int audioKbps;
+    int videoKbps = 0;     // > 0: this bitrate, and a picture size to suit it (to stay under a file size)
 };
 constexpr int kVideoPresetCount = 3;
 extern const VideoPreset kVideoPresets[kVideoPresetCount];
@@ -388,6 +394,9 @@ bool Mp4_IsBusy(uint64_t bytes, uint32_t ms, int w, int h);
 // The picture size a preset gives: busy recordings percent of w x h (never below 640 on the long
 // side, even); calm ones keep their size.
 void Mp4_ShrinkSize(int w, int h, int percent, bool busy, int& outW, int& outH);
+// The picture size that looks clean at kbps (never below 640 on the long side), even.
+void Mp4_FitSize(int w, int h, int fps, int kbps, int& outW, int& outH);
+void Mp4_Downscale(const uint32_t* src, int sw, int sh, uint32_t* dst, int dw, int dh);  // BGRX, averaged
 // Re-encodes a recorded MP4 smaller (size and/or quality), sound included. Runs on any thread.
 // from100 / to100: keep only the frames from..to (100 ns units, trim), sound cut to match.
 bool Mp4_Shrink(const std::wstring& src, const VideoPreset& p, const std::wstring& outPath,

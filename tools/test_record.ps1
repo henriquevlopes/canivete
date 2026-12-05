@@ -70,7 +70,7 @@ function StopApp {
 function WriteIni([string]$extra = "") {
     $ini = "[Screenshot]`r`nFolder=$dir\shots`r`nOpenEditor=0`r`nShowNotification=0`r`n" +
            "[General]`r`nCheckUpdates=0`r`nTheme=$Theme`r`n[Maintenance]`r`nDailyCheck=0`r`n" +
-           "[Gif]`r`nShowKeys=1`r`n[Video]`r`nSound=1`r`nShowKeys=1`r`n$extra"
+           "[Gif]`r`nShowKeys=1`r`nFolder=$dir\shots`r`n[Video]`r`nSound=1`r`nShowKeys=1`r`nFolder=$dir\shots`r`n$extra"
     [IO.File]::WriteAllText((Join-Path $dir "settings.ini"), $ini)
 }
 function StartApp([string[]]$a) {

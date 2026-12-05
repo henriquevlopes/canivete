@@ -16,6 +16,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
+
+#include <objbase.h>
 
 const GifPreset kGifPresets[kGifPresetCount] = {
     {L"smallest", L"Smallest file", L"10 frames a second, 64 colors", 10, 64, 10, false},
@@ -343,27 +346,48 @@ std::vector<Rgb> BuildPalette(const Histogram& hist, int colors) {
     return pal;
 }
 
-// Nearest palette color, cached per 6-bit cell (screen content repeats the same colors a lot).
-class Mapper {
+// Nearest palette color. Read-only once built, so several threads can share it.
+class Palette {
 public:
-    explicit Mapper(const std::vector<Rgb>& pal) : pal_(pal), key_(1 << 18, 0xFFFFFFFF), idx_(1 << 18) {}
-    uint8_t operator()(uint32_t px) {
-        px &= 0xFFFFFF;
-        const int r = px >> 16, g = (px >> 8) & 255, b = px & 255;
-        const int cell = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
-        if (key_[cell] == px) return idx_[cell];
-        const uint8_t i = Nearest(r, g, b);
-        key_[cell] = px;
-        idx_[cell] = i;
-        return i;
+    explicit Palette(const std::vector<Rgb>& pal) : pal_(pal) {
+        // Per 8x8x8 cell of the color cube, the few palette colors that can be the nearest to anything in it:
+        // those not farther (at their closest) than the best color is at its farthest. Same answer as
+        // checking every color (same order, same ties), only far fewer to check.
+        constexpr int kCells = 32 * 32 * 32;
+        start_.resize(kCells + 1);
+        std::vector<int> lo(pal.size());
+        for (int c = 0; c < kCells; ++c) {
+            const int c0[3] = {(c >> 10) * 8, ((c >> 5) & 31) * 8, (c & 31) * 8};
+            static constexpr int kW[3] = {3, 4, 2};
+            int best = INT32_MAX;
+            for (size_t p = 0; p < pal.size(); ++p) {
+                const int v[3] = {pal[p].r, pal[p].g, pal[p].b};
+                int dmin = 0, dmax = 0;
+                for (int k = 0; k < 3; ++k) {
+                    const int a = c0[k], b = c0[k] + 7;
+                    const int out = v[k] < a ? a - v[k] : v[k] > b ? v[k] - b : 0;
+                    const int farD = std::max(std::abs(v[k] - a), std::abs(v[k] - b));
+                    dmin += kW[k] * out * out;
+                    dmax += kW[k] * farD * farD;
+                }
+                lo[p] = dmin;
+                best = std::min(best, dmax);
+            }
+            start_[c] = static_cast<uint32_t>(cand_.size());
+            for (size_t p = 0; p < pal.size(); ++p)
+                if (lo[p] <= best) cand_.push_back(static_cast<uint8_t>(p));
+        }
+        start_[kCells] = static_cast<uint32_t>(cand_.size());
     }
     uint8_t Nearest(int r, int g, int b) const {
+        const int cell = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
         int best = 0, bd = INT32_MAX;
-        for (size_t p = 0; p < pal_.size(); ++p) {
+        for (uint32_t k = start_[cell], e = start_[cell + 1]; k < e; ++k) {
+            const int p = cand_[k];
             const int d = Dist(pal_[p], r, g, b);
             if (d < bd) {
                 bd = d;
-                best = static_cast<int>(p);
+                best = p;
             }
         }
         return static_cast<uint8_t>(best);
@@ -371,6 +395,27 @@ public:
 
 private:
     const std::vector<Rgb>& pal_;
+    std::vector<uint32_t> start_;  // per cell: where its candidates start in cand_
+    std::vector<uint8_t> cand_;
+};
+
+// Nearest palette color, cached per 6-bit cell (screen content repeats the same colors a lot). One per thread.
+class Mapper {
+public:
+    explicit Mapper(const Palette& pal) : pal_(pal), key_(1 << 18, 0xFFFFFFFF), idx_(1 << 18) {}
+    uint8_t operator()(uint32_t px) {
+        px &= 0xFFFFFF;
+        const int r = px >> 16, g = (px >> 8) & 255, b = px & 255;
+        const int cell = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
+        if (key_[cell] == px) return idx_[cell];
+        const uint8_t i = pal_.Nearest(r, g, b);
+        key_[cell] = px;
+        idx_[cell] = i;
+        return i;
+    }
+
+private:
+    const Palette& pal_;
     std::vector<uint32_t> key_;
     std::vector<uint8_t> idx_;
 };
@@ -530,6 +575,8 @@ GifWriter::~GifWriter() {
 bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::wstring& outPath,
                 const std::atomic<bool>& cancel, std::wstring& err, uint32_t from, uint32_t to) {
     if (to <= from) to = from + 1;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);  // leave the PC responsive
+    const ULONGLONG tStart = GetTickCount64();
     // Pass 1: every color that shows between from and to, for the palette.
     Histogram hist;
     int W = 0, H = 0;
@@ -571,7 +618,13 @@ bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::ws
     while ((1 << bits) < static_cast<int>(pal.size()) + 1) ++bits;
     const int tableSize = 1 << bits;
     const uint8_t transparent = static_cast<uint8_t>(tableSize - 1);
-    Mapper map(pal);
+    const Palette nearest(pal);
+    // Helpers that map tiles alongside this thread: three GIFs are made at once, so each takes a share of
+    // half the cores (the other half stays free for whatever else is running).
+    const int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 6, 1, 8);
+    std::vector<Mapper> maps;
+    for (int i = 0; i < workers; ++i) maps.emplace_back(nearest);
+    const ULONGLONG tPalette = GetTickCount64();
 
     FILE* out = nullptr;
     if (_wfopen_s(&out, outPath.c_str(), L"wb") || !out) {
@@ -614,15 +667,28 @@ bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::ws
         bool has = false;
         uint32_t time = 0;
         int x = 0, y = 0, w = 0, h = 0;
-        std::vector<uint8_t> lzw;
+        std::vector<uint8_t> sub, lzw;
+        std::thread packer;  // packs (LZW) this frame while the next one is being worked out
     } pending;
     Lzw lzw;
+    struct JoinPacker {  // also on the early ways out (cancel)
+        std::thread& t;
+        ~JoinPacker() {
+            if (t.joinable()) t.join();
+        }
+    } joinPacker{pending.packer};
     std::vector<uint8_t> sub;
+    std::vector<int> tileList;
+    struct Box {
+        int x0, y0, x1, y1;
+    };
+    std::vector<Box> boxes(workers);
     int64_t writtenCs = 0;  // total delay written so far, for exact timing without drift
     uint32_t firstTime = 0;
     bool haveFirst = false;
 
     auto writePending = [&](uint32_t until) {
+        if (pending.packer.joinable()) pending.packer.join();
         if (!pending.has) return;
         const int64_t endCs = (static_cast<int64_t>(until) - firstTime + 5) / 10;
         int delay = static_cast<int>(endCs - writtenCs);
@@ -643,12 +709,18 @@ bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::ws
 
     // Turns the canvas into a GIF frame: only pixels that look different from what is shown.
     auto emit = [&](uint32_t time) {
-        int x0 = W, y0 = H, x1 = -1, y1 = -1;
-        for (int ty = 0; ty < tilesY; ++ty)
-            for (int tx = 0; tx < tilesX; ++tx) {
-                uint8_t& d = dirty[static_cast<size_t>(ty) * tilesX + tx];
-                if (!d) continue;
-                d = 0;
+        tileList.clear();
+        for (int i = 0; i < tilesX * tilesY; ++i)
+            if (dirty[i]) {
+                dirty[i] = 0;
+                tileList.push_back(i);
+            }
+        std::atomic<size_t> nextTile{0};
+        auto work = [&](int w) {  // each tile's pixels are its own, so helpers never touch the same ones
+            Mapper& map = maps[w];
+            int x0 = W, y0 = H, x1 = -1, y1 = -1;
+            for (size_t k; (k = nextTile++) < tileList.size();) {
+                const int tx = tileList[k] % tilesX, ty = tileList[k] / tilesX;
                 const int ex = std::min(W, (tx + 1) * kTile), ey = std::min(H, (ty + 1) * kTile);
                 for (int y = ty * kTile; y < ey; ++y)
                     for (int x = tx * kTile; x < ex; ++x) {
@@ -673,6 +745,24 @@ bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::ws
                         y1 = std::max(y1, y);
                     }
             }
+            boxes[w] = {x0, y0, x1, y1};
+        };
+        std::thread helpers[8];
+        const int use = std::min<int>(workers, static_cast<int>((tileList.size() + 15) / 16));  // small frames: no helpers
+        for (int w = 1; w < use; ++w)
+            helpers[w] = std::thread([&, w] {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                work(w);
+            });
+        work(0);
+        int x0 = W, y0 = H, x1 = -1, y1 = -1;
+        for (int w = 0; w < std::max(use, 1); ++w) {
+            if (w > 0) helpers[w].join();
+            x0 = std::min(x0, boxes[w].x0);
+            y0 = std::min(y0, boxes[w].y0);
+            x1 = std::max(x1, boxes[w].x1);
+            y1 = std::max(y1, boxes[w].y1);
+        }
         anyDirty = false;
         if (x1 < 0) return;  // nothing visible changed: the previous frame just stays longer
         writePending(time);
@@ -689,9 +779,18 @@ bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::ws
                     sub[static_cast<size_t>(y) * fw + x] = transparent;
                 }
             }
+        pending.has = true;
+        pending.time = time;
+        pending.x = x0;
+        pending.y = y0;
+        pending.w = fw;
+        pending.h = fh;
+        pending.sub.swap(sub);
         pending.lzw.clear();
-        lzw.Encode(sub.data(), sub.size(), std::max(2, bits), pending.lzw);
-        pending = {true, time, x0, y0, fw, fh, std::move(pending.lzw)};
+        pending.packer = std::thread([&] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            lzw.Encode(pending.sub.data(), pending.sub.size(), std::max(2, bits), pending.lzw);
+        });
     };
 
     const uint32_t interval = 1000 / std::max(1, p.fps);
@@ -735,10 +834,120 @@ bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::ws
     const uint32_t stopAt = cutOff ? to : end ? std::max(t, lastT + 100) : lastT + 100;
     writePending(std::max(std::min(stopAt, to), lastT + 20));
     fputc(0x3B, out);
+    Log(L"GIF %s encode: colors %llu ms, frames %llu ms", p.key, tPalette - tStart, GetTickCount64() - tPalette);
     const bool ok = fclose(out) == 0 && haveFirst;
     if (!ok) {
         err = L"the GIF could not be written";
         DeleteFileW(outPath.c_str());
     }
     return ok;
+}
+
+bool Gif_ToMp4(const std::wstring& recording, const std::wstring& outPath, int kbps, const std::atomic<bool>& cancel,
+               std::wstring& err, uint32_t from, uint32_t to) {
+    if (to <= from) to = from + 1;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    Reader rd;
+    if (!rd.Open(recording)) {
+        err = L"can't read the recording";
+        return false;
+    }
+    const int W = rd.w, H = rd.h;
+    constexpr int kFps = 25;  // what GIF recordings capture at most
+    int ow = W, oh = H;
+    Mp4_FitSize(W, H, kFps, kbps, ow, oh);
+    const bool CoOk = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    bool ok = false;
+    {
+        Mp4Writer mp4;
+        std::wstring info;
+        if (!mp4.Open(outPath, ow, oh, kFps, false, info, 70, 96, kbps)) {
+            err = L"no video encoder";
+        } else {
+            std::vector<uint32_t> canvas(static_cast<size_t>(W) * H), frame;
+            const bool scale = ow != W || oh != H;
+            if (scale) frame.resize(static_cast<size_t>(ow) * oh);
+            LONGLONG last = -1;
+            auto put = [&](uint32_t ms) {  // the canvas as a frame at recording time ms
+                const LONGLONG t = static_cast<LONGLONG>(ms - from) * 10000;
+                if (t <= last) return;
+                if (scale) Mp4_Downscale(canvas.data(), W, H, frame.data(), ow, oh);
+                if (mp4.Frame(t, scale ? frame.data() : canvas.data())) last = t;
+            };
+            constexpr uint32_t kStep = 1000 / kFps;
+            uint32_t t = 0, lastT = from, nextAt = from;
+            bool end = false, started = false, cutOff = false, failed = false;
+            while (!end && rd.Next(
+                               t, end, canvas, [](int, int, int, int) {},
+                               [&](uint32_t time) {
+                                   if (!started && time > from) {  // the picture as it is at `from`
+                                       started = true;
+                                       put(from);
+                                       nextAt = from + kStep;
+                                   }
+                                   if (time > to) cutOff = true;
+                                   return !cutOff;
+                               })) {
+                if (cancel) {
+                    failed = true;
+                    err = L"cancelled";
+                    break;
+                }
+                if (end || !started) continue;
+                lastT = t;
+                if (t >= nextAt) {
+                    put(t);
+                    nextAt = t + kStep;
+                }
+            }
+            if (!failed) {
+                if (!started) put(from);
+                put(lastT);  // the last change, if it fell between frames
+                // Hold the last picture until the end, so the video is as long as the recording.
+                const uint32_t stopAt = cutOff ? to : std::max(t, lastT + kStep);
+                put(std::max(stopAt, lastT + kStep) - kStep);
+                ok = mp4.Close();
+                if (!ok) err = L"the video could not be finished";
+            }
+        }
+    }
+    if (CoOk) CoUninitialize();
+    if (!ok) DeleteFileW(outPath.c_str());
+    Log(L"Discord MP4: %dx%d -> %dx%d at %d kbps: %s", W, H, ow, oh, kbps, ok ? L"ok" : err.c_str());
+    return ok;
+}
+
+int Gif_BenchFile(const std::wstring& recording, const std::wstring& outDir, int discordKbps) {
+    std::atomic<bool> cancel{false};
+    std::wstring report;
+    ULONGLONG ms[kGifPresetCount]{};
+    bool ok[kGifPresetCount]{};
+    std::thread th[kGifPresetCount];
+    const ULONGLONG t0 = GetTickCount64();
+    for (int i = 0; i < kGifPresetCount; ++i)
+        th[i] = std::thread([&, i] {
+            std::wstring err;
+            ok[i] = Gif_Encode(recording, kGifPresets[i], outDir + L"\\" + kGifPresets[i].key + L".gif", cancel, err);
+            ms[i] = GetTickCount64() - t0;
+        });
+    ULONGLONG mp4Ms = 0;
+    bool mp4Ok = false;
+    std::thread mp4([&] {
+        if (discordKbps <= 0) return;
+        std::wstring err;
+        mp4Ok = Gif_ToMp4(recording, outDir + L"\\discord.mp4", discordKbps, cancel, err);
+        mp4Ms = GetTickCount64() - t0;
+    });
+    mp4.join();
+    for (std::thread& t : th) t.join();
+    if (discordKbps > 0) report += std::wstring(L"discord: ") + (mp4Ok ? L"" : L"FAILED ") + std::to_wstring(mp4Ms) + L" ms\r\n";
+    for (int i = 0; i < kGifPresetCount; ++i)
+        report += std::wstring(kGifPresets[i].key) + L": " + (ok[i] ? L"" : L"FAILED ") + std::to_wstring(ms[i]) + L" ms\r\n";
+    Log(L"GIF file bench:\r\n%s", report.c_str());
+    FILE* f = nullptr;
+    if (!_wfopen_s(&f, (outDir + L"\\bench.txt").c_str(), L"wb, ccs=UTF-8") && f) {
+        fputws(report.c_str(), f);
+        fclose(f);
+    }
+    return 0;
 }
