@@ -343,6 +343,8 @@ void CaptureLoop(Recording* rec, HWND notify, int delayMs) {
         };
         wait(delayMs);  // let the area picker fade away first
         HDC screen = GetDC(nullptr);
+        HdrGrab hdr;  // monitors with HDR on: true colors instead of the washed-out GDI copy
+        const bool hdrOn = !rec->fake && hdr.Open(r);
         rec->start = NowMs();
         rec->started = true;
         if (audio)
@@ -404,6 +406,10 @@ void CaptureLoop(Recording* rec, HWND notify, int delayMs) {
                 DrawFake(d, t, wall);
             } else {
                 BitBlt(d.dc, 0, 0, d.w, d.h, screen, r.left, r.top, SRCCOPY);
+                if (hdrOn) {
+                    GdiFlush();
+                    hdr.Fix(d, r, 100);
+                }
                 DrawCursorAt(d.dc, r.left, r.top);
             }
             GdiFlush();

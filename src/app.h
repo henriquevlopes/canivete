@@ -283,6 +283,18 @@ RECT VirtualScreenRect();
 bool GrabScreen(const RECT& r, Image& out, bool withCursor);
 void DrawCursorAt(HDC dc, int ox, int oy);  // the mouse pointer, for a grab whose top-left is ox, oy
 
+// ---- hdr.cpp: true colors from monitors with HDR on (a GDI grab looks washed out there) ---------
+class HdrGrab {
+public:
+    HdrGrab();
+    ~HdrGrab();
+    bool Open(const RECT& r);                     // false: no HDR monitor overlaps r, nothing to do
+    int Fix(Dib& d, const RECT& r, int waitMs);   // d holds the GDI grab of r; returns monitors fixed
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
 // ---- notice.cpp: Canivete's own notices (a flyout in the corner), callable from any thread -----
 void Notice_Init();
 void Notice_Show(const wchar_t* title, const std::wstring& text, std::function<void()> onClick);

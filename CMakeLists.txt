@@ -37,6 +37,7 @@ add_executable(Canivete WIN32
     src/notice.cpp
     src/recent.cpp
     src/updatedlg.cpp
+    src/hdr.cpp
     res/canivete.rc
     res/app.manifest
 )
@@ -49,10 +50,10 @@ target_link_options(Canivete PRIVATE $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF
 target_link_libraries(Canivete PRIVATE
     user32 gdi32 shell32 ole32 windowscodecs dwmapi shcore shlwapi comctl32 advapi32
     mfplat mfreadwrite mfuuid mf wuguid oleaut32 setupapi uxtheme
-    runtimeobject wbemuuid cfgmgr32 winhttp bcrypt crypt32 ws2_32 dxgi version delayimp)
+    runtimeobject wbemuuid cfgmgr32 winhttp bcrypt crypt32 ws2_32 dxgi d3d11 version delayimp)
 # DLLs only some features need are loaded the first time they are used, not at start: the copy that
 # sits in the tray maps less.
 target_link_options(Canivete PRIVATE /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll
-    /DELAYLOAD:winhttp.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:gdiplus.dll /DELAYLOAD:setupapi.dll)
+    /DELAYLOAD:winhttp.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:d3d11.dll /DELAYLOAD:gdiplus.dll /DELAYLOAD:setupapi.dll)
 # ONNX Runtime's C API header only: the DLL is downloaded on first use (src/rmbg.cpp).
 target_include_directories(Canivete PRIVATE third_party/onnxruntime/include)

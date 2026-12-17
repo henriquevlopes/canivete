@@ -171,6 +171,11 @@ bool GrabInto(Dib& d, const RECT& r, bool withCursor) {
     HDC screen = GetDC(nullptr);
     const BOOL ok = BitBlt(d.dc, 0, 0, w, h, screen, r.left, r.top, SRCCOPY | CAPTUREBLT);
     ReleaseDC(nullptr, screen);
+    if (ok) {
+        GdiFlush();
+        HdrGrab hdr;
+        if (hdr.Open(r)) Log(L"HDR grab: %d monitor(s) tone-mapped", hdr.Fix(d, r, 500));
+    }
     if (withCursor) DrawCursor(d.dc, r.left, r.top);
     GdiFlush();
     return ok != FALSE;
