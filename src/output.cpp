@@ -711,6 +711,37 @@ bool LoadImageFile(const std::wstring& path, Image& out) {
 
 void Output_CopyImage(const Image& img) { SetClipboardImage(img, EncodePng(img)); }
 
+// The file itself, as Ctrl+C in Explorer does: paste it into a chat, a mail or a folder.
+bool Output_CopyFile(const std::wstring& path) {
+    const size_t bytes = sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t);
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+    if (!g) return false;
+    auto* df = static_cast<DROPFILES*>(GlobalLock(g));
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    memcpy(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES), path.c_str(), path.size() * sizeof(wchar_t));
+    GlobalUnlock(g);
+    HGLOBAL effect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (effect) {
+        *static_cast<DWORD*>(GlobalLock(effect)) = DROPEFFECT_COPY;
+        GlobalUnlock(effect);
+    }
+    bool open = false;
+    for (int i = 0; i < 10 && !(open = OpenClipboard(g_mainWnd)); ++i) Sleep(15);
+    if (!open) {
+        GlobalFree(g);
+        if (effect) GlobalFree(effect);
+        Log(L"Clipboard busy, file not copied");
+        return false;
+    }
+    EmptyClipboard();
+    const bool ok = SetClipboardData(CF_HDROP, g) != nullptr;
+    if (!ok) GlobalFree(g);
+    if (effect && !SetClipboardData(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT), effect)) GlobalFree(effect);
+    CloseClipboard();
+    return ok;
+}
+
 std::wstring Output_SaveImage(const Image& img, const CaptureResult& meta, const std::wstring& path) {
     std::wstring target = path;
     if (target.empty()) {

@@ -1,5 +1,7 @@
 // The little window the tray icon's left click opens: the latest screenshots, GIFs and videos, newest
-// first, with a thumbnail each. Click one to open it; the buttons at the bottom open the three folders.
+// first, as a grid of big thumbnails. Click one to open it, drag it out to drop the file somewhere, or
+// press the copy button that shows on the tile under the mouse to put it back on the clipboard. The
+// buttons at the bottom open the three folders.
 #include "app.h"
 #include "fluent.h"
 #include "theme.h"
@@ -20,8 +22,12 @@ namespace {
 
 constexpr wchar_t kClass[] = L"CaniveteRecent";
 constexpr UINT WM_R_THUMBS = WM_APP + 1;
-constexpr size_t kMaxRows = 40;  // kept in the list
-constexpr int kVisibleRows = 8;
+constexpr UINT_PTR kTimerCopied = 1;
+constexpr size_t kMaxItems = 36;  // kept in the grid
+constexpr int kCols = 3;
+constexpr int kVisibleRows = 3;
+// R.hot / R.down: 0..items-1 a tile, kHotCopy+n its copy button, 1000+n a folder button, 2000 the scroll bar.
+constexpr int kHotFolder = 1000, kHotScroll = 2000, kHotCopy = 3000;
 
 struct Entry {
     std::wstring path, name, kind;
@@ -33,25 +39,35 @@ struct State {
     HWND hwnd = nullptr;
     UINT dpi = 96;
     std::vector<Entry> items;
-    int hot = -1;  // 0..items-1 a row, 1000+n a folder button
+    int hot = -1;
     int gen = 0;
     ULONGLONG hiddenAt = 0;
-    int down = -1;      // row the left button went down on
+    int down = -1;  // what the left button went down on
     POINT downAt{};
     bool dragging = false, dragged = false;
-    int scroll = 0;       // pixels the list is scrolled
+    int scroll = 0;       // pixels the grid is scrolled
     bool sbDrag = false;  // dragging the scroll bar
     int sbGrab = 0;
+    int copied = -1;  // tile whose copy button shows a check mark for a moment
 } R;
 
 int Px(int v) { return MulDiv(v, static_cast<int>(R.dpi), 96); }
 
-int RowH() { return Px(56); }
+int WinW() { return Px(560); }
+int Pad() { return Px(12); }
+int Gap() { return Px(8); }
+int Inset() { return Px(6); }  // thumbnail inside its tile (the hover fill shows around it)
+int TileW() { return (WinW() - 2 * Pad() - (kCols - 1) * Gap()) / kCols; }
+int ThumbW() { return TileW() - 2 * Inset(); }
+int ThumbH() { return ThumbW() * 2 / 3; }
+int TileH() { return Inset() + ThumbH() + Px(42); }
+int RowH() { return TileH() + Gap(); }
 int HeadH() { return Px(40); }
 int FootH() { return Px(48); }
-int VisRows() { return std::max<int>(1, std::min<int>(kVisibleRows, static_cast<int>(R.items.size()))); }
+int Rows() { return (static_cast<int>(R.items.size()) + kCols - 1) / kCols; }
+int VisRows() { return std::max(1, std::min(kVisibleRows, Rows())); }
 int ListH() { return VisRows() * RowH(); }
-int ContentH() { return static_cast<int>(R.items.size()) * RowH(); }
+int ContentH() { return Rows() * RowH(); }
 int MaxScroll() { return std::max(0, ContentH() - ListH()); }
 void SetScroll(int v) {
     v = std::clamp(v, 0, MaxScroll());
@@ -60,11 +76,11 @@ void SetScroll(int v) {
         InvalidateRect(R.hwnd, nullptr, FALSE);
     }
 }
-// The scroll bar's track (right edge of the list) and its thumb.
+// The scroll bar's track (in the right margin of the grid) and its thumb.
 RECT SbTrack() {
     RECT c;
     GetClientRect(R.hwnd, &c);
-    return RECT{c.right - Px(10), HeadH(), c.right - Px(2), HeadH() + ListH()};
+    return RECT{c.right - Px(9), HeadH(), c.right - Px(3), HeadH() + ListH() - Gap()};
 }
 RECT SbThumb() {
     const RECT t = SbTrack();
@@ -135,22 +151,27 @@ void Reload() {
     }
     std::sort(all.begin(), all.end(),
               [](const Entry& a, const Entry& b) { return CompareFileTime(&a.when, &b.when) > 0; });
-    if (all.size() > kMaxRows) all.resize(kMaxRows);
+    if (all.size() > kMaxItems) all.resize(kMaxItems);
     R.items = std::move(all);
+}
+
+// Thumbnails the size of the tiles, made by the shell on a thread (Place() has set the DPI).
+void LoadThumbs() {
     const int gen = ++R.gen;
     std::vector<std::wstring> paths;
     for (const Entry& e : R.items) paths.push_back(e.path);
     const HWND hw = R.hwnd;
-    const int px = Px(48);
-    std::thread([paths, gen, hw, px]() {
+    const SIZE box{ThumbW(), ThumbH()};
+    const int icon = Px(48);
+    std::thread([paths, gen, hw, box, icon]() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         auto* res = new std::vector<HBITMAP>;
         for (const std::wstring& p : paths) {
             HBITMAP bmp = nullptr;
             Microsoft::WRL::ComPtr<IShellItemImageFactory> f;
             if (SUCCEEDED(SHCreateItemFromParsingName(p.c_str(), nullptr, IID_PPV_ARGS(&f))))
-                f->GetImage(SIZE{px, px}, SIIGBF_THUMBNAILONLY, &bmp);
-            if (!bmp && f) f->GetImage(SIZE{px, px}, SIIGBF_ICONONLY, &bmp);
+                f->GetImage(box, SIIGBF_THUMBNAILONLY, &bmp);  // fits the box, keeps the shape
+            if (!bmp && f) f->GetImage(SIZE{icon, icon}, SIIGBF_ICONONLY, &bmp);
             res->push_back(bmp);
         }
         CoUninitialize();
@@ -171,17 +192,26 @@ void Place() {
     R.dpi = dx;
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
-    const int w = Px(380), m = Px(12);
+    const int w = WinW(), m = Px(12);
     const int h = HeadH() + ListH() + FootH();
     const int x = std::min<int>(std::max<int>(pt.x - w / 2, mi.rcWork.left + m), mi.rcWork.right - w - m);
     SetWindowPos(R.hwnd, HWND_TOPMOST, x, mi.rcWork.bottom - h - m, w, h, SWP_SHOWWINDOW);
 }
 
-RECT RowRect(int i) {
-    RECT c;
-    GetClientRect(R.hwnd, &c);
-    const int right = c.right - (MaxScroll() > 0 ? Px(16) : 0);  // the scroll bar has its own strip
-    return RECT{0, HeadH() + i * RowH() - R.scroll, right, HeadH() + (i + 1) * RowH() - R.scroll};
+RECT TileRect(int i) {
+    const int x = Pad() + (i % kCols) * (TileW() + Gap());
+    const int y = HeadH() + (i / kCols) * RowH() - R.scroll;
+    return RECT{x, y, x + TileW(), y + TileH()};
+}
+RECT ThumbRect(int i) {
+    const RECT t = TileRect(i);
+    return RECT{t.left + Inset(), t.top + Inset(), t.right - Inset(), t.top + Inset() + ThumbH()};
+}
+// The copy button: the top-right corner of the thumbnail.
+RECT CopyRect(int i) {
+    const RECT t = ThumbRect(i);
+    const int s = Px(32), m = Px(6);
+    return RECT{t.right - m - s, t.top + m, t.right - m, t.top + m + s};
 }
 
 RECT ButtonRect(int n) {
@@ -196,15 +226,39 @@ RECT ButtonRect(int n) {
 int HitTest(POINT p) {
     for (int n = 0; n < 3; ++n) {
         RECT r = ButtonRect(n);
-        if (PtInRect(&r, p)) return 1000 + n;
+        if (PtInRect(&r, p)) return kHotFolder + n;
     }
     if (p.y < HeadH() || p.y >= HeadH() + ListH()) return -1;
-    if (MaxScroll() > 0 && p.x >= SbTrack().left - Px(4)) return 2000;
+    if (MaxScroll() > 0 && p.x >= SbTrack().left - Px(3)) return kHotScroll;
     for (size_t i = 0; i < R.items.size(); ++i) {
-        RECT r = RowRect(static_cast<int>(i));
-        if (PtInRect(&r, p)) return static_cast<int>(i);
+        const int n = static_cast<int>(i);
+        RECT r = TileRect(n);
+        if (!PtInRect(&r, p)) continue;
+        RECT c = CopyRect(n);
+        return PtInRect(&c, p) ? kHotCopy + n : n;
     }
     return -1;
+}
+
+int TileOf(int hit) { return hit >= kHotCopy ? hit - kHotCopy : hit >= 0 && hit < kHotFolder ? hit : -1; }
+
+void DrawThumb(HDC mem, HDC dc, const Entry& e, const RECT& tr) {
+    const Palette& p = Pal();
+    Fluent_RoundRect(mem, tr, static_cast<float>(Px(4)), p.ctlFill, p.cardStroke);
+    if (!e.thumb) return;
+    BITMAP bm{};
+    GetObjectW(e.thumb, sizeof(bm), &bm);
+    if (bm.bmWidth <= 0 || bm.bmHeight <= 0) return;
+    const int bw = tr.right - tr.left, bh = tr.bottom - tr.top;
+    // Fit the box, never bigger than it came (a file-type icon stays icon-sized).
+    const double sc = std::min({static_cast<double>(bw) / bm.bmWidth, static_cast<double>(bh) / bm.bmHeight, 1.0});
+    const int w = std::max(1, static_cast<int>(bm.bmWidth * sc)), h = std::max(1, static_cast<int>(bm.bmHeight * sc));
+    HDC src = CreateCompatibleDC(dc);
+    HGDIOBJ os = SelectObject(src, e.thumb);
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, bm.bmBitsPixel == 32 ? static_cast<BYTE>(AC_SRC_ALPHA) : BYTE(0)};
+    AlphaBlend(mem, tr.left + (bw - w) / 2, tr.top + (bh - h) / 2, w, h, src, 0, 0, bm.bmWidth, bm.bmHeight, bf);
+    SelectObject(src, os);
+    DeleteDC(src);
 }
 
 void Paint(HDC dc) {
@@ -226,57 +280,52 @@ void Paint(HDC dc) {
     if (R.items.empty()) {
         SelectObject(mem, Fluent_Font(kTypeBody, R.dpi));
         SetTextColor(mem, p.grey);
-        RECT er = RowRect(0);
-        er.left = pad;
+        RECT er{pad, HeadH(), rc.right - pad, HeadH() + ListH()};
         DrawTextW(mem, L"Nothing yet. Take a screenshot, GIF or video.", -1, &er,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     const int clip = SaveDC(mem);
     IntersectClipRect(mem, 0, HeadH(), rc.right, HeadH() + ListH());
+    const int hotTile = TileOf(R.hot);
     for (size_t i = 0; i < R.items.size(); ++i) {
+        const int n = static_cast<int>(i);
         const Entry& e = R.items[i];
-        RECT row = RowRect(static_cast<int>(i));
-        if (row.bottom < HeadH() || row.top > HeadH() + ListH()) continue;
-        if (R.hot == static_cast<int>(i)) {
-            RECT hl = row;
-            InflateRect(&hl, -Px(6), -Px(2));
-            Fluent_RoundRect(mem, hl, static_cast<float>(Px(6)), p.subtleHover);
-        }
-        const int th = Px(44);
-        RECT tr{pad, row.top + (RowH() - th) / 2, pad + th, row.top + (RowH() - th) / 2 + th};
-        if (e.thumb) {
-            BITMAP bm{};
-            GetObjectW(e.thumb, sizeof(bm), &bm);
-            HDC src = CreateCompatibleDC(dc);
-            HGDIOBJ os = SelectObject(src, e.thumb);
-            const double sc = std::min(static_cast<double>(th) / bm.bmWidth, static_cast<double>(th) / bm.bmHeight);
-            const int w = static_cast<int>(bm.bmWidth * sc), h = static_cast<int>(bm.bmHeight * sc);
-            BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, bm.bmBitsPixel == 32 ? static_cast<BYTE>(AC_SRC_ALPHA) : BYTE(0)};
-            AlphaBlend(mem, tr.left + (th - w) / 2, tr.top + (th - h) / 2, w, h, src, 0, 0, bm.bmWidth, bm.bmHeight, bf);
-            SelectObject(src, os);
-            DeleteDC(src);
-        } else {
-            Fluent_RoundRect(mem, tr, static_cast<float>(Px(4)), p.ctlFill);
-        }
-        const int tx = tr.right + Px(12);
-        RECT n1{tx, row.top + Px(8), rc.right - pad, row.top + Px(28)};
-        SelectObject(mem, Fluent_Font(kTypeBody, R.dpi));
+        const RECT tile = TileRect(n);
+        if (tile.bottom < HeadH() || tile.top > HeadH() + ListH()) continue;
+        const bool hot = hotTile == n || TileOf(R.down) == n;
+        if (hot) Fluent_RoundRect(mem, tile, static_cast<float>(Px(8)), p.subtleHover);
+        DrawThumb(mem, dc, e, ThumbRect(n));
+        const int tx = tile.left + Px(8), tr = tile.right - Px(8);
+        const int ty = tile.top + Inset() + ThumbH() + Px(4);
+        RECT n1{tx, ty, tr, ty + Px(18)};
+        SelectObject(mem, Fluent_Font(kTypeCaption, R.dpi));
         SetTextColor(mem, p.text);
         DrawTextW(mem, e.name.c_str(), -1, &n1, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        RECT n2{tx, row.top + Px(29), rc.right - pad, row.top + Px(49)};
+        RECT n2{tx, ty + Px(17), tr, ty + Px(35)};
         SetTextColor(mem, p.grey);
         const std::wstring sub = e.kind + L"  ·  " + Ago(e.when);
         DrawTextW(mem, sub.c_str(), -1, &n2, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        // The copy button only on the tile under the mouse (and while its check mark shows).
+        if (hot || R.copied == n) {
+            const RECT cr = CopyRect(n);
+            const bool bhot = R.hot == kHotCopy + n, pressed = R.down == kHotCopy + n && bhot;
+            const COLORREF fill = pressed ? Fluent_Mix(p.card, p.text, 0.14f)
+                                  : bhot  ? Fluent_Mix(p.card, p.text, 0.08f)
+                                          : p.card;
+            Fluent_RoundRect(mem, cr, static_cast<float>(Px(4)), fill, p.cardStroke);
+            const bool done = R.copied == n;
+            Fluent_DrawGlyph(mem, cr, done ? Glyph::CheckMark : Glyph::Copy, 16, R.dpi, done ? p.success : p.text);
+        }
     }
     RestoreDC(mem, clip);
     if (MaxScroll() > 0) {
         const RECT th = SbThumb();
-        Fluent_RoundRect(mem, th, static_cast<float>(Px(4)), R.sbDrag || R.hot == 2000 ? p.text2 : p.textDis);
+        Fluent_RoundRect(mem, th, static_cast<float>(Px(3)), R.sbDrag || R.hot == kHotScroll ? p.text2 : p.textDis);
     }
     const wchar_t* labels[3] = {L"Screenshots", L"GIFs", L"Videos"};
     for (int n = 0; n < 3; ++n)
         Fluent_DrawButton(mem, ButtonRect(n), R.dpi, labels[n], Fluent_Font(kTypeBody, R.dpi), false,
-                          R.hot == 1000 + n, false, true, false);
+                          R.hot == kHotFolder + n, false, true, false);
     SelectObject(mem, of);
     BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
@@ -297,6 +346,35 @@ void OpenDir(const std::wstring& d) {
     ShellExecuteW(nullptr, L"open", d.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+void OpenItem(const std::wstring& path) {
+    Log(L"Recent: open %s", path.c_str());
+    // A test copy only says what it would open: it must not start the user's photo or video app.
+    if (!TestMode()) ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// Back on the clipboard as right after the capture: a screenshot as the picture, a GIF, WebP or video
+// as the file (what chats, mail and Explorer take; a picture of it would lose the animation).
+void CopyItem(int i) {
+    if (i < 0 || i >= static_cast<int>(R.items.size())) return;
+    const Entry& e = R.items[i];
+    bool ok = false;
+    if (e.kind == L"Screenshot") {
+        Image img;
+        ok = LoadImageFile(e.path, img);
+        if (ok) Output_CopyImage(img);
+    } else {
+        ok = GetFileAttributesW(e.path.c_str()) != INVALID_FILE_ATTRIBUTES && Output_CopyFile(e.path);
+    }
+    Log(L"Recent: copy %s %s (%s)", e.kind.c_str(), ok ? L"done" : L"FAILED", e.path.c_str());
+    if (!ok) {
+        Tray_Notify(L"Couldn't copy", e.name + L" could not be read.");
+        return;
+    }
+    R.copied = i;
+    SetTimer(R.hwnd, kTimerCopied, 1200, nullptr);
+    InvalidateRect(R.hwnd, nullptr, FALSE);
+}
+
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_R_THUMBS: {
@@ -310,6 +388,13 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
+    case WM_TIMER:
+        if (wp == kTimerCopied) {
+            KillTimer(h, kTimerCopied);
+            R.copied = -1;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) Hide();
         return 0;
@@ -318,7 +403,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN: {
         const POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        if (MaxScroll() > 0 && p.x >= SbTrack().left - Px(4) && p.y >= HeadH() && p.y < HeadH() + ListH()) {
+        if (MaxScroll() > 0 && p.x >= SbTrack().left - Px(3) && p.y >= HeadH() && p.y < HeadH() + ListH()) {
             const RECT th = SbThumb();
             if (p.y < th.top || p.y >= th.bottom) {  // click in the track: thumb jumps there
                 const RECT t = SbTrack();
@@ -333,9 +418,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         const int hit = HitTest(p);
-        R.down = (hit >= 0 && hit < 1000) ? hit : -1;
+        R.down = TileOf(hit) >= 0 ? hit : -1;
         R.downAt = p;
-        if (R.down >= 0) SetCapture(h);
+        if (R.down >= 0) {
+            SetCapture(h);
+            InvalidateRect(h, nullptr, FALSE);
+        }
         return 0;
     }
     case WM_MOUSEWHEEL:
@@ -348,7 +436,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             SetScroll(MulDiv(GET_Y_LPARAM(lp) - R.sbGrab - t.top, MaxScroll(), std::max<int>(1, t.bottom - t.top - len)));
             return 0;
         }
-        if (R.down >= 0 && (wp & MK_LBUTTON)) {
+        if (R.down >= 0 && R.down < kHotFolder && (wp & MK_LBUTTON)) {  // a tile (not its copy button) dragged out
             const int dx = GET_X_LPARAM(lp) - R.downAt.x, dy = GET_Y_LPARAM(lp) - R.downAt.y;
             if (abs(dx) > GetSystemMetrics(SM_CXDRAG) || abs(dy) > GetSystemMetrics(SM_CYDRAG)) {
                 const int i = R.down;
@@ -387,24 +475,27 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         const int down = R.down;
         R.down = -1;
+        InvalidateRect(h, nullptr, FALSE);
         if (R.dragged) {
             R.dragged = false;
             return 0;
         }
         int hit = HitTest(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
-        if (hit < 1000 && hit != down) hit = -1;
-        if (hit >= 1000 && hit < 2000) {
+        if (TileOf(hit) >= 0 && hit != down) hit = -1;  // pressed on one thing, let go on another
+        if (hit >= kHotCopy) {
+            CopyItem(hit - kHotCopy);  // the window stays open: the check mark says it worked
+        } else if (hit >= kHotFolder && hit < kHotScroll) {
             Hide();
-            OpenDir(hit == 1000 ? ScreenshotsDir() : hit == 1001 ? GifsDir() : VideosDir());
+            OpenDir(hit == kHotFolder ? ScreenshotsDir() : hit == kHotFolder + 1 ? GifsDir() : VideosDir());
         } else if (hit >= 0 && hit < static_cast<int>(R.items.size())) {
             const std::wstring path = R.items[hit].path;
             Hide();
-            ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            OpenItem(path);
         }
         return 0;
     }
     case WM_SETCURSOR:
-        SetCursor(LoadCursorW(nullptr, (R.hot >= 0 && R.hot != 2000) ? IDC_HAND : IDC_ARROW));
+        SetCursor(LoadCursorW(nullptr, (R.hot >= 0 && R.hot != kHotScroll) ? IDC_HAND : IDC_ARROW));
         return TRUE;
     case WM_PRINTCLIENT:
         Paint(reinterpret_cast<HDC>(wp));
@@ -443,10 +534,19 @@ void Recent_Toggle() {
         return;
     }
     R.hot = -1;
+    R.down = -1;
     R.scroll = 0;
     R.sbDrag = false;
+    R.copied = -1;
+    KillTimer(R.hwnd, kTimerCopied);
     Reload();
     Place();
+    LoadThumbs();
     SetForegroundWindow(R.hwnd);
     SetFocus(R.hwnd);
+    if (TestMode() && !R.items.empty()) {  // where things are, for the UI test
+        const RECT t = TileRect(0), c = CopyRect(0);
+        Log(L"Recent shown: %zu items, dpi %u, tile0 %d,%d-%d,%d copy0 %d,%d-%d,%d", R.items.size(), R.dpi, t.left,
+            t.top, t.right, t.bottom, c.left, c.top, c.right, c.bottom);
+    }
 }

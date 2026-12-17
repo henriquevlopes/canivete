@@ -307,6 +307,7 @@ void Ocr_Image(std::unique_ptr<Image> img);  // async: read the text, copy it, s
 // ---- output.cpp ----------------------------------------------------------------------------
 void Output_Init();
 bool Output_DragFile(const std::wstring& path);  // starts a drag of a file (blocks until dropped)
+bool Output_CopyFile(const std::wstring& path);  // the file on the clipboard (CF_HDROP), like Ctrl+C in Explorer
 void Output_Process(std::unique_ptr<CaptureResult> r);  // async: encode, save, clipboard, toast
 void Output_OnDone(LPARAM job);                          // main thread part
 void Output_ShowFile(const std::wstring& path, const std::wstring& line1, const std::wstring& line2);  // toast with the file's thumbnail, draggable
