@@ -1,0 +1,42 @@
+name: Enhancement or idea
+description: Improve something that exists, or suggest something new
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Canivete aims to stay small and light: one native exe, Windows built-ins only, no new runtimes.
+        Ideas that fit that are the most likely to happen. Please write in English, one change per issue.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Enhancement (improve something that exists)
+        - Idea (something new, for later)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Screenshot, Editor, GIF/Video, OCR, Image, Uploads, Maintenance, General]
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do
+      description: The job you are trying to get done, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How it could work
+      description: What you would press or see. Mock-ups welcome.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to work on this myself

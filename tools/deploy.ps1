@@ -2,7 +2,9 @@
 # Usage:  powershell -ExecutionPolicy Bypass -File tools\deploy.ps1
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
+# The usual CMake install folder, else cmake on the PATH (Developer PowerShell).
 $cmake = "C:\Program Files\CMake\bin\cmake.exe"
+if (-not (Test-Path $cmake)) { $cmake = "cmake" }
 $dest = Join-Path $env:LOCALAPPDATA "Programs\Canivete"
 
 if (-not (Test-Path "$root\build\Canivete.sln") -and -not (Test-Path "$root\build\Canivete.slnx")) {

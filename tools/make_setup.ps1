@@ -14,7 +14,9 @@ $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
 if (-not $iscc) { throw 'ISCC.exe not found. Run: winget install --id JRSoftware.InnoSetup -e' }
 
 if (-not $NoBuild) {
-    & "C:\Program Files\CMake\bin\cmake.exe" --build build --config Release -- /v:minimal
+    $cmake = "C:\Program Files\CMake\bin\cmake.exe"
+    if (-not (Test-Path $cmake)) { $cmake = "cmake" }
+    & $cmake --build build --config Release -- /v:minimal
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 }
 

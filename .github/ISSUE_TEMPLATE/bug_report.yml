@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in Canivete is broken or does the wrong thing
+labels: [Bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report this. Please write in English, one problem per issue.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Press Ctrl+PrtSc
+        2. Drag over an area on the second monitor
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Screenshot, Editor, GIF/Video, OCR, Image, Uploads, Maintenance, General]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Canivete version
+      description: Right-click the tray icon, Settings, General tab (the update line shows it).
+      placeholder: 0.7.2
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and setup
+      description: Windows build, monitors and their scaling, HDR on or off, if it matters.
+      placeholder: Windows 11 24H2, two monitors (100% and 150%)
+  - type: textarea
+    id: log
+    attributes:
+      label: Log and screenshots
+      description: |
+        The log is at %APPDATA%\Canivete\logs\canivete.log. Paste the lines from around the problem
+        (check them first: remove anything private). Screenshots or a short GIF help a lot.
+      render: text
