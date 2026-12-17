@@ -2,7 +2,7 @@
 
 Research from 2026-11-10 in Apple's guides (Preview, Finder, Quick Look, Image Capture). Nothing
 was tried on a Mac. Items marked *(unconfirmed)* did not come from an Apple page. It is a baseline
-for a possible PDF tool in Canivete ([#14](https://github.com/henriquevlopes/canivete/issues/14)); no decision yet. Moved here from Henri's Notion notes on
+for a possible PDF tool in Canivete; the idea is parked (2026-12-17). Moved here from Henri's Notion notes on
 2026-12-17.
 
 Main sources: [Preview User Guide](https://support.apple.com/guide/preview/welcome/mac) and
