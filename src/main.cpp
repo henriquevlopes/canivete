@@ -27,6 +27,7 @@ constexpr UINT kCmdMaintCheck = 95;  // --maint-check: the daily background chec
 constexpr UINT kCmdClickNotice = 94; // --click-notice (test copy): as if the last notice was clicked
 constexpr UINT kCmdDriveConnect = 93;  // --drive-connect: Google Drive sign-in (as the Settings button)
 constexpr UINT kCmdS3Test = 92;        // --s3-test: upload a small test file to S3
+constexpr UINT kCmdRecent = 91;        // --recent: the recent captures window (as a tray left-click)
 constexpr UINT_PTR kTimerDeferred = 10;
 constexpr UINT_PTR kTimerResize = 11;
 constexpr UINT_PTR kTimerRename = 12;
@@ -534,6 +535,8 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             Upload_DriveConnect();
         else if (wp == kCmdS3Test)
             Upload_S3Test();
+        else if (wp == kCmdRecent)
+            Recent_Toggle();
         else if (wp == kCmdClickNotice && TestMode())
             SendMessageW(h, WM_APP_TRAY, 0, NIN_BALLOONUSERCLICK);
         else if (wp == kCmdAlreadyRunning)
@@ -879,6 +882,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int) {
         else if (!_wcsicmp(argv[1], L"--click-notice")) cmd = kCmdClickNotice;
         else if (!_wcsicmp(argv[1], L"--drive-connect")) cmd = kCmdDriveConnect;
         else if (!_wcsicmp(argv[1], L"--s3-test")) cmd = kCmdS3Test;
+        else if (!_wcsicmp(argv[1], L"--recent")) cmd = kCmdRecent;
     }
     LocalFree(argv);
 

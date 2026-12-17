@@ -462,31 +462,6 @@ void CaptureLoop(Recording* rec, HWND notify, int delayMs) {
     if (notify) PostMessageW(notify, WM_REC_DONE, full ? 1 : 0, 0);
 }
 
-void CopyFileToClipboard(const std::wstring& path) {
-    const size_t bytes = sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t);
-    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
-    if (!g) return;
-    auto* df = static_cast<DROPFILES*>(GlobalLock(g));
-    df->pFiles = sizeof(DROPFILES);
-    df->fWide = TRUE;
-    memcpy(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES), path.c_str(), path.size() * sizeof(wchar_t));
-    GlobalUnlock(g);
-    HGLOBAL effect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
-    if (effect) {
-        *static_cast<DWORD*>(GlobalLock(effect)) = DROPEFFECT_COPY;
-        GlobalUnlock(effect);
-    }
-    if (!OpenClipboard(g_mainWnd)) {
-        GlobalFree(g);
-        if (effect) GlobalFree(effect);
-        return;
-    }
-    EmptyClipboard();
-    SetClipboardData(CF_HDROP, g);
-    if (effect) SetClipboardData(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT), effect);
-    CloseClipboard();
-}
-
 // ---- save window -----------------------------------------------------------------------------
 
 // The save window serves both GIFs and videos; these pick the right list of choices.
@@ -693,7 +668,7 @@ void SaveChoice(int i) {
         return;
     }
     e.path.clear();  // moved: nothing left to clean up
-    CopyFileToClipboard(path);
+    Output_CopyFile(path);
     SaveSettingValue(R.rec->video ? L"Video" : L"Gif", L"Preset", PresetKey(i));
     (R.rec->video ? g_settings.videoPreset : g_settings.gifPreset) = PresetKey(i);
     std::wstring what = SizeText(e.size);
