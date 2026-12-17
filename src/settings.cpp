@@ -189,6 +189,8 @@ void LoadSettings() {
     s.openEditor = ReadBool(L"Screenshot", L"OpenEditor", false);
     s.videoSound = ReadBool(L"Video", L"Sound", true);
     s.videoMic = ReadBool(L"Video", L"Microphone", false);
+    s.videoMicId = ReadStr(L"Video", L"MicrophoneId", L"");
+    s.videoMicName = ReadStr(L"Video", L"MicrophoneName", L"");
     s.gifShowKeys = ReadBool(L"Gif", L"ShowKeys", false);
     s.gifAllKeys = ReadBool(L"Gif", L"ShowAllKeys", false);
     s.videoShowKeys = ReadBool(L"Video", L"ShowKeys", false);
@@ -248,6 +250,8 @@ void SaveSettings(const Settings& s) {
     WriteBool(L"Screenshot", L"OpenEditor", s.openEditor);
     WriteBool(L"Video", L"Sound", s.videoSound);
     WriteBool(L"Video", L"Microphone", s.videoMic);
+    WriteStr(L"Video", L"MicrophoneId", s.videoMicId);
+    WriteStr(L"Video", L"MicrophoneName", s.videoMicName);
     WriteBool(L"Gif", L"ShowKeys", s.gifShowKeys);
     WriteBool(L"Gif", L"ShowAllKeys", s.gifAllKeys);
     WriteBool(L"Video", L"ShowKeys", s.videoShowKeys);

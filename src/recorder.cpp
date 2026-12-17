@@ -324,7 +324,7 @@ void CaptureLoop(Recording* rec, HWND notify, int delayMs) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (g_settings.videoSound || g_settings.videoMic) {
             audio = std::make_unique<AudioCapture>();
-            if (!audio->Open(g_settings.videoSound, g_settings.videoMic, rec->soundInfo)) audio.reset();
+            if (!audio->Open(g_settings.videoSound, g_settings.videoMic, g_settings.videoMicId, rec->soundInfo)) audio.reset();
             Log(L"Video sound: %s", rec->soundInfo.c_str());
         }
         std::wstring info;

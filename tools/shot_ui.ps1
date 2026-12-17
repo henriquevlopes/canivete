@@ -5,7 +5,8 @@
 #   powershell -ExecutionPolicy Bypass -File tools\hidden_test.ps1 "powershell -ExecutionPolicy Bypass -File tools\shot_ui.ps1 -Theme dark -Out test_out\ui\after"
 param([string]$Exe = (Join-Path $PSScriptRoot "..\build\Release\Canivete.exe"),
       [string]$Out = (Join-Path $PSScriptRoot "..\test_out\ui"), [string]$Theme = "dark", [string]$Prefix = "",
-      [string]$Only = "")  # e.g. "settings,maint": only those windows
+      [string]$Only = "",  # e.g. "settings,maint": only those windows
+      [string]$Ini = "")   # extra settings.ini lines, ; between lines, e.g. "[Video];Microphone=1"
 
 $ErrorActionPreference = "Stop"
 $dir = $env:CANIVETE_TEST
@@ -34,7 +35,9 @@ public static class S {
     cds.ptr = Marshal.StringToHGlobalUni(text);
     try { SendMessage(h, 0x004A, IntPtr.Zero, ref cds); } finally { Marshal.FreeHGlobal(cds.ptr); }
   }
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
   public static void Capture(IntPtr h, string file) {
+    SetThreadDpiAwarenessContext((IntPtr)(-4));  // per-monitor: else the size comes scaled down and only part of the window is saved
     RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, 0x585);  // invalidate, erase, frame, all children, update now
     RECT r; GetWindowRect(h, out r);
     using (var b = new Bitmap(r.r - r.l, r.b - r.t)) {
@@ -97,7 +100,7 @@ $env:CANIVETE_GIF_FAKE = "1"
 $env:CANIVETE_RMBG_FAKE = "1"
 
 try {
-    WriteIni
+    WriteIni ($Ini -replace ';', "`r`n")
     # ---- Settings: a few tabs --------------------------------------------------------------------
     if (Want "settings") {
         Start-Process $Exe
@@ -105,10 +108,10 @@ try {
         & $Exe --settings
         $h = Window $null "Canivete Settings"
         if ($h -ne [IntPtr]::Zero) {
-            $nav = [S]::GetDlgItem($h, 255)  # IDC_NAV
+            $nav = [S]::GetDlgItem($h, 256)  # IDC_NAV
             foreach ($t in @(@(0, "general"), @(1, "screenshots"), @(2, "color"), @(4, "video"), @(5, "uploads"), @(6, "images"), @(8, "maintenance"))) {
                 [void][S]::SendMessage($nav, 0x186, [IntPtr]$t[0], [IntPtr]::Zero)                  # LB_SETCURSEL
-                [void][S]::SendMessage($h, 0x111, [IntPtr](255 + (1 -shl 16)), $nav)                 # LBN_SELCHANGE
+                [void][S]::SendMessage($h, 0x111, [IntPtr](256 + (1 -shl 16)), $nav)                 # LBN_SELCHANGE
                 Start-Sleep -Milliseconds 300
                 Shot $h ("settings_" + $t[1])
             }
