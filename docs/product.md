@@ -32,10 +32,10 @@ the languages that matter, speed, and dependencies (Windows' own OCR, nothing ex
 ## Distribution and updates
 
 - One public repository holds the code and the signed releases (since 2026-11-11). The old
-  separate builds repo is still to be removed ([#13](https://github.com/henriquevlopes/canivete/issues/13)).
+  separate builds repo is gone.
 - Install with one command through GitHub Pages, no own domain:
-  `irm https://henriquevlopes.github.io/canivete/get.txt | iex`. A short own domain is an open
-  idea ([#15](https://github.com/henriquevlopes/canivete/issues/15)).
+  `irm https://henriquevlopes.github.io/canivete/get.txt | iex`. A short own domain was
+  considered and dropped (2026-12-17).
 - Updates in the Discord style: a green dot on the tray icon and one click to update and
   restart. Only releases signed by the author are installed.
 - No Windows toast notifications: Canivete shows its own small windows instead.

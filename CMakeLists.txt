@@ -42,6 +42,9 @@ add_executable(Canivete WIN32
     res/app.manifest
 )
 
+# The exe's version resource (Explorer > Properties > Details) takes its numbers from project() above.
+configure_file(res/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/version.h @ONLY)
+target_include_directories(Canivete PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_definitions(Canivete PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
     CANIVETE_VERSION=L"${PROJECT_VERSION}")
 target_compile_options(Canivete PRIVATE /W4 /utf-8 /permissive- /EHsc
