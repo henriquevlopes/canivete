@@ -731,6 +731,29 @@ LRESULT CALLBACK SaveProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         Discard();
         return 0;
+    case WM_DPICHANGED: {  // dragged to a monitor with another scale: grow or shrink everything with it
+        const int oldDpi = static_cast<int>(std::lround(R.scale * 96)), newDpi = HIWORD(wp);
+        if (newDpi > 0 && newDpi != oldDpi) {
+            R.scale = newDpi / 96.0;
+            R.saveFont = Fluent_Font(kTypeBody, newDpi);
+            R.bigFont = Fluent_Font(kTypeBodyStrong, newDpi);
+            for (HWND c = GetWindow(h, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+                RECT cr;
+                GetWindowRect(c, &cr);
+                MapWindowPoints(nullptr, h, reinterpret_cast<POINT*>(&cr), 2);
+                SetWindowPos(c, nullptr, MulDiv(cr.left, newDpi, oldDpi), MulDiv(cr.top, newDpi, oldDpi),
+                             MulDiv(cr.right - cr.left, newDpi, oldDpi), MulDiv(cr.bottom - cr.top, newDpi, oldDpi),
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                SendMessageW(c, WM_SETFONT,
+                             reinterpret_cast<WPARAM>(GetDlgCtrlID(c) == IDC_INFO ? R.bigFont : R.saveFont), FALSE);
+            }
+            if (R.trim) Trim_SetDpi(R.trim, newDpi);
+        }
+        const RECT* r = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(h, nullptr, TRUE);
+        return 0;
+    }
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN:
         SetBkMode(reinterpret_cast<HDC>(wp), TRANSPARENT);

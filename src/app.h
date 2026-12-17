@@ -463,6 +463,7 @@ HWND Trim_Create(HWND parent, int id, int x, int y, int w, int h, const std::vec
                  uint32_t durationMs, int fps, UINT dpi);
 void Trim_Get(HWND trim, uint32_t& fromMs, uint32_t& toMs);
 void Trim_Set(HWND trim, uint32_t fromMs, uint32_t toMs);
+void Trim_SetDpi(HWND trim, UINT dpi);  // the window moved to a monitor with another scale
 uint32_t Trim_SnapMs(uint32_t ms, int fps);  // to the nearest frame boundary
 
 // ---- alpha.cpp -----------------------------------------------------------------------------

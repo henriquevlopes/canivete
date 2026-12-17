@@ -380,6 +380,13 @@ void Trim_Get(HWND trim, uint32_t& fromMs, uint32_t& toMs) {
     toMs = t ? t->to : 0;
 }
 
+void Trim_SetDpi(HWND trim, UINT dpi) {
+    auto* t = reinterpret_cast<Trim*>(GetWindowLongPtrW(trim, GWLP_USERDATA));
+    if (!t || !dpi) return;
+    t->dpi = dpi;
+    InvalidateRect(trim, nullptr, FALSE);
+}
+
 void Trim_Set(HWND trim, uint32_t fromMs, uint32_t toMs) {
     auto* t = reinterpret_cast<Trim*>(GetWindowLongPtrW(trim, GWLP_USERDATA));
     if (!t) return;

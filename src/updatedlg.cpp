@@ -5,6 +5,7 @@
 #include "theme.h"
 
 #include <commctrl.h>
+#include <shellscalingapi.h>
 
 #include <algorithm>
 
@@ -51,6 +52,16 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         Layout();
         return 0;
+    case WM_DPICHANGED: {  // dragged to a monitor with another scale
+        D.dpi = HIWORD(wp);
+        SendMessageW(Child(IDC_HEAD), WM_SETFONT, reinterpret_cast<WPARAM>(Fluent_Font(kTypeBodyStrong, D.dpi)), TRUE);
+        for (int id : {IDC_VERS, IDC_LOG, IDC_STATE, IDC_GO, IDC_LATER})
+            SendMessageW(Child(id), WM_SETFONT, reinterpret_cast<WPARAM>(Fluent_Font(kTypeBody, D.dpi)), TRUE);
+        const RECT* r = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        Layout();
+        return 0;
+    }
     case WM_COMMAND:
         if (LOWORD(wp) == IDC_GO && !D.working) {
             SetWorking(true);
@@ -94,10 +105,16 @@ void UpdateDlg_Show() {
     const UpdateInfo& u = Update_Info();
     POINT pt{};
     GetCursorPos(&pt);
-    D.dpi = GetDpiForSystem();
-    const int w = Px(560), h = Px(500);
-    D.hwnd = CreateWindowExW(WS_EX_TOPMOST, kClass, L"Canivete update", WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT,
-                             CW_USEDEFAULT, w, h, nullptr, nullptr, g_hinst, nullptr);
+    // Made straight on the monitor under the mouse: made elsewhere and moved, a monitor with another
+    // scale would leave it sized and lettered for the first one.
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    UINT mdx = 96, mdy = 96;
+    if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mdx, &mdy)) || !mdx) mdx = 96;
+    D.dpi = mdx;
+    D.hwnd = CreateWindowExW(WS_EX_TOPMOST, kClass, L"Canivete update", WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                             mi.rcWork.left, mi.rcWork.top, Px(560), Px(500), nullptr, nullptr, g_hinst, nullptr);
     if (!D.hwnd) return;
     D.dpi = GetDpiForWindow(D.hwnd);
     auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD ex = 0) {
@@ -122,9 +139,6 @@ void UpdateDlg_Show() {
     SetWorking(false);
     RECT rc{0, 0, Px(560), Px(500)};
     AdjustWindowRectExForDpi(&rc, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST, D.dpi);
-    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(mon, &mi);
     const int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
     SetWindowPos(D.hwnd, HWND_TOPMOST, (mi.rcWork.left + mi.rcWork.right - ww) / 2, (mi.rcWork.top + mi.rcWork.bottom - wh) / 2, ww, wh,
                  SWP_NOACTIVATE);
