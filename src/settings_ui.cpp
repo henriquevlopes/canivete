@@ -106,6 +106,8 @@ enum : int {
     IDC_S3TEST,
     IDC_S3STATUS,
     IDC_THEME,
+    IDC_VMICLBL,  // (new ids go last: test scripts use the numbers above, e.g. IDC_NAV = 255)
+    IDC_VMICDEV,
     IDC_OFFNOTE0 = 300,  // "Turned off" notes 300..307, one per Feature
 };
 
@@ -192,6 +194,7 @@ struct UI {
     bool accepted = false;  // a key was taken while the current modifiers are held
     std::bitset<256> swallowed;
     HHOOK hook = nullptr;
+    std::vector<AudioDevice> mics;  // the microphone list's entries after "Default (Windows)"
 } U;
 
 int g_lastTab = 0;  // the window opens on the tab it was closed on
@@ -448,6 +451,11 @@ void Build() {
     y += kRow;
     RowLine(y);
     Switch(IDC_VMIC, L"Record the microphone", y);
+    y += kRow;
+    RowLine(y);
+    Add(WC_STATICW, L"Microphone", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, IDC_VMICLBL, kL + kPad + 28, y + 14,
+        kCX - kL - kPad - 36, 20);
+    Combo(IDC_VMICDEV, kCX, y, kFW, 240);
     y += kRow;
     RowLine(y);
     Switch(IDC_VKEYS, L"Show keys and clicks in the recording", y);
@@ -841,6 +849,7 @@ void UpdateEnable() {
     for (int id : {IDC_QLABEL, IDC_QUALITY, IDC_QSPIN}) EnableWindow(Item(id), save && JpgSelected());
     EnableWindow(Item(IDC_GALLKEYS), U.on[kFeatGif] && Checked(IDC_GKEYS));
     EnableWindow(Item(IDC_VALLKEYS), U.on[kFeatVideo] && Checked(IDC_VKEYS));
+    for (int id : {IDC_VMICLBL, IDC_VMICDEV}) EnableWindow(Item(id), U.on[kFeatVideo] && Checked(IDC_VMIC));
     if (U.hwnd) InvalidateRect(U.hwnd, nullptr, TRUE);  // text box frames follow
 }
 
@@ -939,6 +948,30 @@ void UploadHelp() {
     }
 }
 
+// The microphone list: the Windows default, then every microphone plugged in now. A chosen one that
+// isn't there (a headset left in a drawer) stays in the list, marked, so the choice isn't lost.
+void FillMics() {
+    HWND box = Item(IDC_VMICDEV);
+    SendMessageW(box, CB_RESETCONTENT, 0, 0);
+    SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Default (Windows)"));
+    U.mics = Audio_Microphones();
+    const Settings& s = g_settings;
+    int sel = 0;
+    for (size_t i = 0; i < U.mics.size(); ++i)
+        if (!s.videoMicId.empty() && U.mics[i].id == s.videoMicId) sel = static_cast<int>(i) + 1;
+    const bool missing = !s.videoMicId.empty() && !sel;
+    if (missing) {
+        U.mics.push_back({s.videoMicId, s.videoMicName.empty() ? L"Chosen microphone" : s.videoMicName});
+        sel = static_cast<int>(U.mics.size());
+    }
+    for (size_t i = 0; i < U.mics.size(); ++i) {
+        std::wstring t = U.mics[i].name;
+        if (missing && i + 1 == U.mics.size()) t += L" (not connected: the default is used)";
+        SendMessageW(box, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.c_str()));
+    }
+    SendMessageW(box, CB_SETCURSEL, sel, 0);
+}
+
 void Populate() {
     const Settings& s = g_settings;
     for (int f = 0; f < kFeatCount; ++f) U.on[f] = s.features[f];
@@ -977,6 +1010,7 @@ void Populate() {
     SetCheck(IDC_EDITOR, s.openEditor);
     SetCheck(IDC_VSOUND, s.videoSound);
     SetCheck(IDC_VMIC, s.videoMic);
+    FillMics();
     SetCheck(IDC_GKEYS, s.gifShowKeys);
     SetCheck(IDC_GALLKEYS, s.gifAllKeys);
     SetCheck(IDC_VKEYS, s.videoShowKeys);
@@ -1035,6 +1069,14 @@ void Apply() {
     s.openEditor = Checked(IDC_EDITOR);
     s.videoSound = Checked(IDC_VSOUND);
     s.videoMic = Checked(IDC_VMIC);
+    const LRESULT mic = SendMessageW(Item(IDC_VMICDEV), CB_GETCURSEL, 0, 0);
+    if (mic >= 1 && mic <= static_cast<LRESULT>(U.mics.size())) {
+        s.videoMicId = U.mics[mic - 1].id;
+        s.videoMicName = U.mics[mic - 1].name;
+    } else {
+        s.videoMicId.clear();
+        s.videoMicName.clear();
+    }
     s.gifShowKeys = Checked(IDC_GKEYS);
     s.gifAllKeys = Checked(IDC_GALLKEYS);
     s.videoShowKeys = Checked(IDC_VKEYS);
@@ -1441,6 +1483,7 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_SAVE:
         case IDC_GKEYS:
         case IDC_VKEYS:
+        case IDC_VMIC:
             UpdateEnable();
             break;
         case IDC_FORMAT:

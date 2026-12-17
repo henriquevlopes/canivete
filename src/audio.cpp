@@ -70,7 +70,43 @@ struct Stream {
     }
 };
 
+// PKEY_Device_FriendlyName ("Microphone (USB Headset)"), spelled out so no extra header or library is needed.
+constexpr PROPERTYKEY kFriendlyName = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+
+std::wstring DeviceName(IMMDevice* dev) {
+    std::wstring name;
+    ComPtr<IPropertyStore> ps;
+    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps))) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(ps->GetValue(kFriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal) name = v.pwszVal;
+        PropVariantClear(&v);
+    }
+    return name;
+}
+
 }  // namespace
+
+std::vector<AudioDevice> Audio_Microphones() {
+    std::vector<AudioDevice> out;
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<IMMDeviceCollection> all;
+    UINT n = 0;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) ||
+        FAILED(en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &all)) || FAILED(all->GetCount(&n)))
+        return out;
+    for (UINT i = 0; i < n; ++i) {
+        ComPtr<IMMDevice> dev;
+        LPWSTR id = nullptr;
+        if (FAILED(all->Item(i, &dev)) || FAILED(dev->GetId(&id))) continue;
+        AudioDevice d{id, DeviceName(dev.Get())};
+        CoTaskMemFree(id);
+        if (d.name.empty()) d.name = L"Microphone " + std::to_wstring(i + 1);
+        out.push_back(std::move(d));
+    }
+    std::sort(out.begin(), out.end(), [](const AudioDevice& a, const AudioDevice& b) { return a.name < b.name; });
+    return out;
+}
 
 struct AudioCapture::Impl {
     Stream desk, mic;
@@ -123,7 +159,7 @@ uint64_t AudioCapture::Frames() const { return p_->frames; }
 uint64_t AudioCapture::Padded() const { return p_->padded; }
 uint64_t AudioCapture::Cut() const { return p_->cut; }
 
-bool AudioCapture::Open(bool desktop, bool mic, std::wstring& info) {
+bool AudioCapture::Open(bool desktop, bool mic, const std::wstring& micId, std::wstring& info) {
     Impl& p = *p_;
     wchar_t fake[8];
     if (TestMode() && GetEnvironmentVariableW(L"CANIVETE_AUDIO_FAKE", fake, 8) > 0) {
@@ -136,7 +172,7 @@ bool AudioCapture::Open(bool desktop, bool mic, std::wstring& info) {
         info = L"no sound system";
         return false;
     }
-    std::wstring problems;
+    std::wstring problems, micName;
     if (desktop) {
         ComPtr<IMMDevice> dev;
         HRESULT hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
@@ -165,9 +201,25 @@ bool AudioCapture::Open(bool desktop, bool mic, std::wstring& info) {
         }
     }
     if (mic) {
+        // The chosen microphone; when it's unplugged or gone, the Windows default instead.
         ComPtr<IMMDevice> dev;
-        HRESULT hr = en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
-        if (SUCCEEDED(hr)) hr = p.mic.Open(dev.Get(), false);
+        HRESULT hr = E_FAIL;
+        if (!micId.empty()) {
+            DWORD state = 0;
+            if (SUCCEEDED(en->GetDevice(micId.c_str(), &dev)) && SUCCEEDED(dev->GetState(&state)) &&
+                state == DEVICE_STATE_ACTIVE)
+                hr = p.mic.Open(dev.Get(), false);
+            if (FAILED(hr)) {
+                problems += L"chosen microphone not found, used the default ";
+                p.mic = Stream{};
+                dev.Reset();
+            }
+        }
+        if (FAILED(hr)) {
+            hr = en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+            if (SUCCEEDED(hr)) hr = p.mic.Open(dev.Get(), false);
+        }
+        if (SUCCEEDED(hr)) micName = DeviceName(dev.Get());
         if (SUCCEEDED(hr)) p.hasMic = true;
         else {
             wchar_t s[64];
@@ -176,6 +228,7 @@ bool AudioCapture::Open(bool desktop, bool mic, std::wstring& info) {
         }
     }
     info = p.hasDesk && p.hasMic ? L"computer sound + microphone" : p.hasDesk ? L"computer sound" : p.hasMic ? L"microphone" : L"none";
+    if (p.hasMic && !micName.empty()) info += L" (" + micName + L")";
     if (!problems.empty()) info += L"; " + problems;
     return p.hasDesk || p.hasMic;
 }

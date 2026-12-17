@@ -59,6 +59,7 @@ struct Settings {
     bool openEditor = false;  // open the editor after each capture instead of the preview
     bool videoSound = true;   // videos: record what the computer plays
     bool videoMic = false;    // videos: record the microphone
+    std::wstring videoMicId, videoMicName;  // which microphone (Windows device id; empty = the Windows default)
     std::wstring hkGifPause, hkVideoPause;  // pause / resume while recording (only held while recording)
     bool gifShowKeys = false, videoShowKeys = false;  // draw keys and clicks into the recording
     bool gifAllKeys = false, videoAllKeys = false;    // every key, not only shortcuts and special keys
@@ -421,13 +422,20 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& p, const std::wstrin
 
 // ---- audio.cpp -----------------------------------------------------------------------------
 // Sound for videos: computer sound (loopback) and/or the microphone, mixed, 48 kHz stereo 16-bit.
+// The microphones Windows has now (active capture devices): id and name.
+struct AudioDevice {
+    std::wstring id, name;
+};
+std::vector<AudioDevice> Audio_Microphones();
+
 class AudioCapture {
 public:
     struct Impl;
     using Writer = std::function<void(LONGLONG time100ns, const int16_t* frames, UINT32 count)>;
     AudioCapture();
     ~AudioCapture();
-    bool Open(bool desktop, bool mic, std::wstring& info);  // false: nothing to record (info says why)
+    // micId: the microphone to record (empty or missing = the Windows default).
+    bool Open(bool desktop, bool mic, const std::wstring& micId, std::wstring& info);  // false: nothing to record (info says why)
     // Records until stop, calling write on this thread. start100ns: QPC time (100 ns) of video frame 0.
     void Run(LONGLONG start100ns, const std::atomic<bool>& stop, const Writer& write);
     // Recording paused / resumed at this QPC time (100 ns): sound from the pause is left out and the
