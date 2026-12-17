@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.25)
+cmake_minimum_required(VERSION 3.25)
 project(Canivete VERSION 0.9.2 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
