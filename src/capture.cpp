@@ -416,7 +416,7 @@ void FinishPick() {
     Color_Picked(RGB((px >> 16) & 255, (px >> 8) & 255, px & 255), at);
 }
 
-void OnMove(POINT p) {
+void OnMove(POINT p, bool square) {  // square: Shift is held
     S.cur = p;
     if (S.picking) {
         Redraw();
@@ -424,10 +424,17 @@ void OnMove(POINT p) {
     }
     if (S.down && !S.dragging && (std::abs(p.x - S.anchor.x) > 3 || std::abs(p.y - S.anchor.y) > 3))
         S.dragging = true;
-    if (S.dragging)
+    if (S.dragging) {
+        if (square) {  // Shift held: a perfect square, grown from the anchor toward the cursor
+            const int sx = p.x < S.anchor.x ? -1 : 1, sy = p.y < S.anchor.y ? -1 : 1;
+            int side = std::max(std::abs(p.x - S.anchor.x), std::abs(p.y - S.anchor.y));
+            side = std::min(side, static_cast<int>(sx > 0 ? S.vr.right - 1 - S.anchor.x : S.anchor.x - S.vr.left));
+            side = std::min(side, static_cast<int>(sy > 0 ? S.vr.bottom - 1 - S.anchor.y : S.anchor.y - S.vr.top));
+            p = {S.anchor.x + sx * side, S.anchor.y + sy * side};
+        }
         S.sel = {std::min(S.anchor.x, p.x), std::min(S.anchor.y, p.y), std::max(S.anchor.x, p.x) + 1,
                  std::max(S.anchor.y, p.y) + 1};
-    else
+    } else
         UpdateHover();
     Redraw();
 }
@@ -449,7 +456,7 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetCursor(LoadCursorW(nullptr, IDC_CROSS));
         return TRUE;
     case WM_MOUSEMOVE:
-        if (S.active) OnMove(ScreenPt(lp));
+        if (S.active) OnMove(ScreenPt(lp), (wp & MK_SHIFT) != 0);
         return 0;
     case WM_LBUTTONDOWN:
         if (!S.active) return 0;
@@ -475,8 +482,15 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             Close();
         }
         return 0;
+    case WM_KEYUP:
+        if (S.active && wp == VK_SHIFT && S.dragging) OnMove(S.cur, false);  // back to a free rectangle
+        return 0;
     case WM_KEYDOWN: {
         if (!S.active) return 0;
+        if (wp == VK_SHIFT) {  // square at once, without waiting for the mouse to move
+            if (S.dragging) OnMove(S.cur, true);
+            return 0;
+        }
         if (wp == VK_ESCAPE) {
             Close();
             return 0;
