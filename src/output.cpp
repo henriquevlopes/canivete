@@ -760,7 +760,7 @@ std::wstring Output_NewPath(const CaptureResult& meta, const wchar_t* ext) {
     GetLocalTime(&t);
     const std::wstring e = ext;
     auto endsWith = [&](const wchar_t* x) { return e.size() >= wcslen(x) && _wcsicmp(e.c_str() + e.size() - wcslen(x), x) == 0; };
-    const std::wstring dir = endsWith(L".gif") ? GifsDir() : endsWith(L".mp4") ? VideosDir() : ScreenshotsDir();
+    const std::wstring dir = endsWith(L".gif") || endsWith(L".webp") ? GifsDir() : endsWith(L".mp4") ? VideosDir() : ScreenshotsDir();
     const std::wstring base = dir + L"\\" + ExpandPattern(g_settings.fileName, meta, t);
     SHCreateDirectoryExW(nullptr, base.substr(0, base.find_last_of(L'\\')).c_str(), nullptr);
     return UniquePath(base, ext);

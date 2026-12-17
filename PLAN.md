@@ -95,7 +95,10 @@ Same pipeline ShareX 21 now uses by default, refined with OBS details:
   15 fps. After stop: build one shared 256-color palette from all frames, dither (Sierra Lite or
   ordered/Bayer for smaller files), write only the changed rectangle of each frame, exact timings.
   Port ShareX's `AdaptiveGifQuantizer` + `GifWriter` (already does exactly this).
-  Optional later: animated WebP, much smaller than GIF.
+  Animated WebP built (2026-12-17): one more choice in the GIF save window. libwebp 1.6.0 (BSD) built in
+  from third_party/libwebp (exe +~390 KB). Each frame lossy or lossless, whichever is smaller (q80, method 2),
+  15 fps; pixels that changed less than the encoder's own tolerance are kept as sent, else slow fades and pans
+  drift. Measured at 900x600, 8 s: scrolling code ~30% smaller than the Balanced GIF, a panning photo ~5x smaller.
   MP4 built (2026-11-10), video only: same BitBlt capture loop as the GIF at 30 fps, own BGRX → NV12
   (BT.709 video range) on the CPU, Media Foundation sink writer with hardware transforms on (NVIDIA
   H.264 Encoder MFT here), quality mode 70 accepted, bitrate fallback ~0.08 bit/pixel, software

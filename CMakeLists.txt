@@ -55,5 +55,14 @@ target_link_libraries(Canivete PRIVATE
 # sits in the tray maps less.
 target_link_options(Canivete PRIVATE /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll
     /DELAYLOAD:winhttp.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:d3d11.dll /DELAYLOAD:gdiplus.dll /DELAYLOAD:setupapi.dll)
+# libwebp (Google, BSD license), built in as static libraries: animated WebP from GIF recordings.
+# Only the encoder and the animation muxer are used; none of its tools are built.
+foreach(opt ANIM_UTILS CWEBP DWEBP GIF2WEBP IMG2WEBP VWEBP WEBPINFO WEBPMUX EXTRAS)
+    set(WEBP_BUILD_${opt} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(WEBP_BUILD_LIBWEBPMUX ON CACHE BOOL "" FORCE)
+add_subdirectory(third_party/libwebp EXCLUDE_FROM_ALL)
+target_link_libraries(Canivete PRIVATE webp libwebpmux)
+target_include_directories(Canivete PRIVATE third_party/libwebp/src)
 # ONNX Runtime's C API header only: the DLL is downloaded on first use (src/rmbg.cpp).
 target_include_directories(Canivete PRIVATE third_party/onnxruntime/include)

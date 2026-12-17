@@ -20,6 +20,9 @@
 
 #include <objbase.h>
 
+#include "webp/encode.h"
+#include "webp/mux.h"
+
 const GifPreset kGifPresets[kGifPresetCount] = {
     {L"smallest", L"Smallest file", L"10 frames a second, 64 colors", 10, 64, 10, false},
     {L"balanced", L"Balanced", L"15 frames a second, 256 colors", 15, 256, 3, false},
@@ -29,6 +32,12 @@ const GifPreset kGifPresets[kGifPresetCount] = {
 namespace {
 
 constexpr uint32_t kEndMark = 0xFFFFFFFF;
+
+uint64_t FileBytes(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return 0;
+    return (static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+}
 constexpr int kTile = 32;
 
 // ---- recording file reader -------------------------------------------------------------------
@@ -917,6 +926,149 @@ bool Gif_ToMp4(const std::wstring& recording, const std::wstring& outPath, int k
     return ok;
 }
 
+// Animated WebP (libwebp): the encoder itself only writes the part of each frame that changed.
+bool Gif_ToWebp(const std::wstring& recording, const std::wstring& outPath, const std::atomic<bool>& cancel,
+                std::wstring& err, uint32_t from, uint32_t to, int quality, int fps) {
+    if (to <= from) to = from + 1;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    const ULONGLONG t0 = GetTickCount64();
+    Reader rd;
+    if (!rd.Open(recording)) {
+        err = L"can't read the recording";
+        return false;
+    }
+    const int W = rd.w, H = rd.h;
+    if (W > WEBP_MAX_DIMENSION || H > WEBP_MAX_DIMENSION) {
+        err = L"too big for WebP";
+        return false;
+    }
+    WebPAnimEncoderOptions ao;
+    WebPConfig cfg;
+    WebPPicture pic;
+    if (!WebPAnimEncoderOptionsInit(&ao) || !WebPConfigInit(&cfg) || !WebPPictureInit(&pic)) {
+        err = L"WebP encoder version mismatch";
+        return false;
+    }
+    ao.anim_params.loop_count = 0;  // loop forever, like the GIFs
+    ao.kmax = 0;  // no extra key frames: each frame stores only what changed (key frames only help seeking)
+    // Each frame is stored lossy or lossless, whichever is smaller: lossless wins on text and flat UI,
+    // lossy on photos, gradients and video.
+    ao.allow_mixed = quality >= 0;
+    if (quality < 0) {  // lossless only: -1..-10 = effort 0..9
+        WebPConfigLosslessPreset(&cfg, std::clamp(-quality - 1, 0, 9));
+    } else {
+        cfg.quality = static_cast<float>(quality);
+        cfg.method = 2;  // about twice as fast as the default 4, files ~5% bigger
+    }
+    // Pixels that changed by less than this stay as they were sent. The encoder itself also skips
+    // small changes, but compares with the previous frame, not with what is shown: a slow fade or pan
+    // would then drift further and further from the real picture.
+    const int keep = quality < 0 ? 0 : static_cast<int>(31 - 30 * std::sqrt(quality / 100.0) + 0.5);
+    cfg.thread_level = 1;
+    WebPAnimEncoder* enc = WebPAnimEncoderNew(W, H, &ao);
+    pic.width = W;
+    pic.height = H;
+    pic.use_argb = 1;
+    if (!enc || !WebPPictureAlloc(&pic)) {
+        if (enc) WebPAnimEncoderDelete(enc);
+        err = L"out of memory";
+        return false;
+    }
+    struct Cleanup {
+        WebPAnimEncoder* e;
+        WebPPicture* p;
+        ~Cleanup() {
+            WebPPictureFree(p);
+            WebPAnimEncoderDelete(e);
+        }
+    } cleanup{enc, &pic};
+
+    std::vector<uint32_t> canvas(static_cast<size_t>(W) * H);
+    bool failed = false;
+    int frames = 0;
+    int lastTs = -1;
+    auto put = [&](uint32_t ms) {  // the canvas as a frame at recording time ms
+        const int ts = static_cast<int>(ms - from);
+        if (ts <= lastTs || failed) return;
+        // BGRX in memory is ARGB as a little-endian uint32; the X byte is made opaque. pic keeps the last
+        // frame sent, so small changes are left out against what is really shown.
+        for (int y = 0; y < H; ++y) {
+            const uint32_t* s = &canvas[static_cast<size_t>(y) * W];
+            uint32_t* d = pic.argb + static_cast<size_t>(y) * pic.argb_stride;
+            for (int x = 0; x < W; ++x) {
+                const uint32_t v = s[x] | 0xFF000000u;
+                if (frames && keep > 0) {
+                    const uint32_t o = d[x];
+                    if (std::abs(static_cast<int>(v & 255) - static_cast<int>(o & 255)) <= keep &&
+                        std::abs(static_cast<int>((v >> 8) & 255) - static_cast<int>((o >> 8) & 255)) <= keep &&
+                        std::abs(static_cast<int>((v >> 16) & 255) - static_cast<int>((o >> 16) & 255)) <= keep)
+                        continue;
+                }
+                d[x] = v;
+            }
+        }
+        if (!WebPAnimEncoderAdd(enc, &pic, ts, &cfg)) {
+            failed = true;
+            err = L"WebP frame failed";
+            return;
+        }
+        lastTs = ts;
+        ++frames;
+    };
+    const uint32_t step = 1000 / std::max(1, fps);
+    uint32_t t = 0, lastT = from, nextAt = from;
+    bool end = false, started = false, cutOff = false, dirty = false;
+    while (!end && rd.Next(
+                       t, end, canvas, [&](int, int, int, int) { dirty = true; },
+                       [&](uint32_t time) {
+                           if (!started && time > from) {  // the picture as it is at `from`
+                               started = true;
+                               put(from);
+                               dirty = false;
+                               nextAt = from + step;
+                           }
+                           if (time > to) cutOff = true;
+                           return !cutOff;
+                       })) {
+        if (cancel) {
+            failed = true;
+            err = L"cancelled";
+            break;
+        }
+        if (failed) break;
+        if (end || !started) continue;
+        lastT = t;
+        if (dirty && t >= nextAt) {
+            put(t);
+            dirty = false;
+            nextAt = t + step;
+        }
+    }
+    bool ok = false;
+    if (!failed) {
+        if (!started) put(from);
+        if (dirty) put(lastT);  // the last change, if it fell between frames
+        const uint32_t stopAt = cutOff ? to : std::max(t, lastT + 100);
+        const int endTs = std::max(static_cast<int>(stopAt - from), lastTs + 20);
+        WebPData data;
+        WebPDataInit(&data);
+        if (!failed && WebPAnimEncoderAdd(enc, nullptr, endTs, nullptr) && WebPAnimEncoderAssemble(enc, &data)) {
+            FILE* out = nullptr;
+            ok = !_wfopen_s(&out, outPath.c_str(), L"wb") && out;
+            if (ok) ok = fwrite(data.bytes, 1, data.size, out) == data.size;
+            if (out && fclose(out)) ok = false;
+            if (!ok) err = L"the WebP could not be written";
+        } else if (err.empty()) {
+            err = L"WebP encoding failed";
+        }
+        WebPDataClear(&data);
+    }
+    if (!ok) DeleteFileW(outPath.c_str());
+    Log(L"WebP %s: %d frames, %llu ms%s%s", quality < 0 ? L"lossless" : (L"q" + std::to_wstring(quality)).c_str(), frames,
+        GetTickCount64() - t0, ok ? L"" : L", failed: ", err.c_str());
+    return ok;
+}
+
 int Gif_BenchFile(const std::wstring& recording, const std::wstring& outDir, int discordKbps) {
     std::atomic<bool> cancel{false};
     std::wstring report;
@@ -943,6 +1095,22 @@ int Gif_BenchFile(const std::wstring& recording, const std::wstring& outDir, int
     if (discordKbps > 0) report += std::wstring(L"discord: ") + (mp4Ok ? L"" : L"FAILED ") + std::to_wstring(mp4Ms) + L" ms\r\n";
     for (int i = 0; i < kGifPresetCount; ++i)
         report += std::wstring(kGifPresets[i].key) + L": " + (ok[i] ? L"" : L"FAILED ") + std::to_wstring(ms[i]) + L" ms\r\n";
+    // Animated WebP in a few settings, one after another (sizes to compare with the GIFs above).
+    const struct {
+        const wchar_t* name;
+        int q;
+    } webps[] = {{L"webp-lossless", -4}, {L"webp-80", 80}};
+    for (const auto& v : webps) {
+        std::wstring err;
+        const ULONGLONG w0 = GetTickCount64();
+        const std::wstring path = outDir + L"\\" + v.name + L".webp";
+        const bool wok = Gif_ToWebp(recording, path, cancel, err, 0, UINT32_MAX, v.q, 15);
+        report += std::wstring(v.name) + L": " + (wok ? L"" : L"FAILED ") + std::to_wstring(GetTickCount64() - w0) +
+                  L" ms, " + std::to_wstring(FileBytes(path)) + L" bytes\r\n";
+    }
+    for (int i = 0; i < kGifPresetCount; ++i)
+        report += std::wstring(kGifPresets[i].key) + L".gif: " +
+                  std::to_wstring(FileBytes(outDir + L"\\" + kGifPresets[i].key + L".gif")) + L" bytes\r\n";
     Log(L"GIF file bench:\r\n%s", report.c_str());
     FILE* f = nullptr;
     if (!_wfopen_s(&f, (outDir + L"\\bench.txt").c_str(), L"wb, ccs=UTF-8") && f) {

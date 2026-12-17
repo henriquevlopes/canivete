@@ -102,9 +102,12 @@ struct Encoded {
     bool done = false, ok = false;
 };
 
-// The save window's choices: the three presets, then one made to fit in a Discord message.
+// The save window's choices: the three presets, one made to fit in a Discord message, then (GIF recordings only)
+// an animated WebP.
 constexpr int kDiscord = kGifPresetCount;
-constexpr int kChoices = kGifPresetCount + 1;
+constexpr int kWebp = kGifPresetCount + 1;
+constexpr int kChoices = kGifPresetCount + 2;
+constexpr int kWebpQuality = 80, kWebpFps = 15;
 constexpr uint64_t kDiscordBytes = 19'500'000;  // Discord's free limit is 20 MB (since August 2026)
 
 struct State {
@@ -489,10 +492,13 @@ void CopyFileToClipboard(const std::wstring& path) {
 // The save window serves both GIFs and videos; these pick the right list of choices.
 static_assert(kGifPresetCount == kVideoPresetCount, "the save window has one button per choice");
 bool SavingVideo() { return R.rec && R.rec->video; }
+int Shown() { return SavingVideo() ? kWebp : kChoices; }  // buttons in the window (no WebP for videos)
 const wchar_t* PresetKey(int i) {
+    if (i == kWebp) return L"webp";
     return i == kDiscord ? L"discord" : SavingVideo() ? kVideoPresets[i].key : kGifPresets[i].key;
 }
 const wchar_t* PresetTitle(int i) {
+    if (i == kWebp) return L"WebP (much smaller)";
     return i == kDiscord ? L"For Discord" : SavingVideo() ? kVideoPresets[i].title : kGifPresets[i].title;
 }
 
@@ -506,8 +512,9 @@ VideoPreset VideoChoice(int i) {
 }
 
 std::wstring Note(int i) {
-    if (i == kDiscord) {
-        std::wstring s = L"a video under 20 MB, plays right in the chat";
+    if (i == kDiscord || i == kWebp) {
+        std::wstring s = i == kWebp ? L"15 frames a second, all colors, plays in browsers"
+                                    : L"a video under 20 MB, plays right in the chat";
         const Encoded& e = R.enc[i];
         if (!e.done) s += L"   ·   making it…";
         else if (!e.ok) s += L"   ·   failed";
@@ -632,6 +639,19 @@ void StartEncoders() {
         }
         return;
     }
+    R.enc[kWebp].path = file.substr(0, file.size() - 4) + L"-webp.webp";
+    R.encoders[kWebp] = std::thread([file, notify, from, to] {
+        Encoded& e = R.enc[kWebp];
+        const ULONGLONG t0 = GetTickCount64();
+        std::wstring err;
+        e.ok = Gif_ToWebp(file, e.path, R.cancelEncode, err, from, to, kWebpQuality, kWebpFps);
+        e.ms = GetTickCount64() - t0;
+        e.size = e.ok ? FileSize(e.path) : 0;
+        if (!R.cancelEncode)
+            Log(L"WebP: %s in %llu ms%s%s", SizeText(e.size).c_str(), e.ms, e.ok ? L"" : L", failed: ", err.c_str());
+        e.done = true;
+        PostMessageW(notify, WM_GIF_ENCODED, kWebp, 0);
+    });
     for (int i = 0; i < kGifPresetCount; ++i) {
         R.enc[i].path = file.substr(0, file.size() - 4) + L"-" + kGifPresets[i].key + L".gif";
         R.encoders[i] = std::thread([i, file, notify, from, to] {
@@ -660,9 +680,11 @@ void SaveChoice(int i) {
     R.cancelEncode = true;
     for (std::thread& t : R.encoders)
         if (t.joinable()) t.join();
-    const std::wstring path = Output_NewPath(R.rec->meta, video ? L".mp4" : L".gif");
+    const bool webp = i == kWebp;
+    const std::wstring path = Output_NewPath(R.rec->meta, video ? L".mp4" : webp ? L".webp" : L".gif");
     if (!MoveFileExW(e.path.c_str(), path.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING)) {
-        const std::wstring msg = std::wstring(video ? L"The video" : L"The GIF") + L" could not be saved to\n" + path;
+        const std::wstring msg =
+            std::wstring(video ? L"The video" : webp ? L"The WebP" : L"The GIF") + L" could not be saved to\n" + path;
         if (TestMode()) Log(L"%s", msg.c_str());
         else MessageBoxW(R.save, msg.c_str(), L"Canivete", MB_ICONWARNING);
         // The ones not finished yet were stopped: show which are still there to pick.
@@ -683,12 +705,12 @@ void SaveChoice(int i) {
         Log(L"Video saved (%s, %s, %u ms, sound: %s) -> %s", PresetKey(i), SizeText(e.size).c_str(),
             R.trimTo - R.trimFrom, R.rec->soundInfo.empty() ? L"off" : R.rec->soundInfo.c_str(), path.c_str());
     } else
-        Log(L"GIF saved (%s, %s, %u ms) -> %s", PresetKey(i), SizeText(e.size).c_str(), R.trimTo - R.trimFrom,
+        Log(L"%s saved (%s, %s, %u ms) -> %s", webp ? L"WebP" : L"GIF", PresetKey(i), SizeText(e.size).c_str(), R.trimTo - R.trimFrom,
             path.c_str());
     HWND up = GetDlgItem(R.save, IDC_UPLOADTOO);
     if (up && SendMessageW(up, BM_GETCHECK, 0, 0) == BST_CHECKED) Upload_File(path, false);  // its own notices
     else
-        Output_ShowFile(path, video ? L"Video saved and copied" : L"GIF saved and copied",
+        Output_ShowFile(path, video ? L"Video saved and copied" : webp ? L"WebP saved and copied" : L"GIF saved and copied",
                         path.substr(path.find_last_of(L'\\') + 1) + L"  (" + what + L")");
     DestroyWindow(R.save);
 }
@@ -723,7 +745,7 @@ LRESULT CALLBACK SaveProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (id >= IDC_PRESET0 && id < IDC_PRESET0 + kChoices) SaveChoice(id - IDC_PRESET0);
+        if (id >= IDC_PRESET0 && id < IDC_PRESET0 + Shown()) SaveChoice(id - IDC_PRESET0);
         else if (id == IDOK) SaveChoice(R.def);
         else if (id == IDC_DISCARD || id == IDCANCEL) Discard();
         else if (id == IDC_UPLOADTOO && HIWORD(wp) == BN_CLICKED) {  // remembered for next time
@@ -785,7 +807,7 @@ void OpenSaveWindow() {
     R.scale = dpi / 96.0;
     const int W = Px(500), pad = Px(16), btnH = Px(58), trimH = Px(214);
     const bool canUpload = Upload_Ready();
-    const int H = pad + Px(24) + Px(8) + kChoices * (btnH + Px(6)) + (canUpload ? Px(30) : 0) + Px(8) +
+    const int H = pad + Px(24) + Px(8) + Shown() * (btnH + Px(6)) + (canUpload ? Px(30) : 0) + Px(8) +
                   trimH + Px(12) + Px(32) + pad;
     RECT wr{0, 0, W, H};
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU, ex = 0;  // a normal Windows 11 title bar
@@ -796,7 +818,7 @@ void OpenSaveWindow() {
     // Enter takes the choice made last time.
     const std::wstring& last = rec.video ? g_settings.videoPreset : g_settings.gifPreset;
     R.def = 1;
-    for (int i = 0; i < kChoices; ++i)
+    for (int i = 0; i < Shown(); ++i)
         if (last == PresetKey(i)) R.def = i;
     R.save = CreateWindowExW(ex, kSaveClass, rec.video ? L"Save video" : L"Save GIF", style, x, y, ww, wh, nullptr,
                              nullptr, g_hinst, nullptr);
@@ -809,7 +831,7 @@ void OpenSaveWindow() {
                              R.save, reinterpret_cast<HMENU>(IDC_INFO), g_hinst, nullptr);
     SendMessageW(t, WM_SETFONT, reinterpret_cast<WPARAM>(R.bigFont), FALSE);
     int by = pad + Px(32);
-    for (int i = 0; i < kChoices; ++i) {
+    for (int i = 0; i < Shown(); ++i) {
         HWND b = CreateWindowExW(0, WC_BUTTONW, PresetTitle(i),
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED |
                                      (i == R.def ? BS_DEFCOMMANDLINK : BS_COMMANDLINK),
@@ -1710,6 +1732,8 @@ int Recorder_Bench(const RECT& r, int ms, const std::wstring& outDir) {
     for (int i = 0; i < kGifPresetCount; ++i)
         report += std::wstring(kGifPresets[i].key) + L": " + (enc[i].ok ? SizeText(enc[i].size) : L"FAILED") + L" in " +
                   std::to_wstring(enc[i].ms) + L" ms\r\n";
+    // The recording is kept next to the GIFs, to encode again with --gif-encode.
+    MoveFileExW(rec->file.c_str(), (outDir + L"\\recording.cgf").c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING);
     DeleteFileW(rec->file.c_str());
     Log(L"GIF bench: %s", report.c_str());
     FILE* f = nullptr;

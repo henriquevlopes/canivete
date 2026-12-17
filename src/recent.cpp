@@ -77,6 +77,7 @@ RECT SbThumb() {
 
 bool IsKind(const std::wstring& ext, std::wstring& kind) {
     if (ext == L".gif") kind = L"GIF";
+    else if (ext == L".webp") kind = L"WebP";
     else if (ext == L".mp4") kind = L"Video";
     else if (ext == L".png" || ext == L".jpg" || ext == L".jpeg") kind = L"Screenshot";
     else return false;

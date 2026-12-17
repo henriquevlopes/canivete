@@ -365,6 +365,10 @@ bool Gif_Encode(const std::wstring& recording, const GifPreset& p, const std::ws
 // For Discord: the GIF recording as an MP4 at kbps (picture made smaller to suit), no sound.
 bool Gif_ToMp4(const std::wstring& recording, const std::wstring& outPath, int kbps, const std::atomic<bool>& cancel,
                std::wstring& err, uint32_t fromMs = 0, uint32_t toMs = UINT32_MAX);
+// Animated WebP (libwebp), much smaller than a GIF. quality 0-100 (each frame lossy or lossless, whichever is
+// smaller), or -1..-10 for lossless only.
+bool Gif_ToWebp(const std::wstring& recording, const std::wstring& outPath, const std::atomic<bool>& cancel,
+                std::wstring& err, uint32_t fromMs = 0, uint32_t toMs = UINT32_MAX, int quality = 80, int fps = 15);
 int Gif_BenchFile(const std::wstring& recording, const std::wstring& outDir, int discordKbps = 0);  // headless: every preset, timed
 
 // ---- video.cpp -----------------------------------------------------------------------------
