@@ -217,9 +217,9 @@ RECT CopyRect(int i) {
 RECT ButtonRect(int n) {
     RECT c;
     GetClientRect(R.hwnd, &c);
-    const int pad = Px(12), gap = Px(8);
-    const int bw = (c.right - 2 * pad - 2 * gap) / 3;
-    const int x = pad + n * (bw + gap);
+    const int pad = Px(12), gap = Px(8), label = Px(96);  // "Open folder" on the left
+    const int bw = (c.right - 2 * pad - label - 2 * gap) / 3;
+    const int x = pad + label + n * (bw + gap);
     return RECT{x, c.bottom - FootH() + Px(8), x + bw, c.bottom - Px(8)};
 }
 
@@ -322,6 +322,12 @@ void Paint(HDC dc) {
         const RECT th = SbThumb();
         Fluent_RoundRect(mem, th, static_cast<float>(Px(3)), R.sbDrag || R.hot == kHotScroll ? p.text2 : p.textDis);
     }
+    // The buttons open the folders in Explorer: say so.
+    const RECT b0 = ButtonRect(0);
+    RECT lr{Px(14), b0.top, b0.left - Px(8), b0.bottom};
+    SelectObject(mem, Fluent_Font(kTypeBody, R.dpi));
+    SetTextColor(mem, p.text2);
+    DrawTextW(mem, L"Open folder", -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     const wchar_t* labels[3] = {L"Screenshots", L"GIFs", L"Videos"};
     for (int n = 0; n < 3; ++n)
         Fluent_DrawButton(mem, ButtonRect(n), R.dpi, labels[n], Fluent_Font(kTypeBody, R.dpi), false,
