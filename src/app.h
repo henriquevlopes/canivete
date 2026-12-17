@@ -427,7 +427,8 @@ private:
 
 // ---- recorder.cpp --------------------------------------------------------------------------
 void Recorder_Start(const RECT& r, bool video = false);  // records that screen area until Recorder_Stop
-bool Recorder_Active();              // recording, or its save window is open
+void Recorder_Prepare(const RECT& r, bool video);  // picked area: adjust it (drag edges, type a size), then Record
+bool Recorder_Active();              // recording, setting up, or its save window is open
 void Recorder_Stop();                // stop recording (or bring the save window forward)
 void Recorder_Shutdown();            // app is closing: stop and throw away anything in progress
 HWND Recorder_Window();              // the save window, for IsDialogMessage

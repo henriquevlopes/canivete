@@ -1065,6 +1065,330 @@ LRESULT CALLBACK BarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
+// ---- area setup: adjust the area (and type an exact size) before the recording starts ----------------
+
+constexpr wchar_t kEdgeClass[] = L"CaniveteGifEdge";
+constexpr wchar_t kSetupClass[] = L"CaniveteGifSetup";
+enum { IDC_SETW = 130, IDC_SETH = 131, IDC_SETREC = 132, IDC_SETCANCEL = 133, IDC_SETLOCK = 134 };
+constexpr int kMinSide = 16;
+
+struct Setup {
+    HWND wnd = nullptr, edW = nullptr, edH = nullptr;
+    HWND edges[4]{};  // top, bottom, left, right: drag to resize
+    RECT rect{}, vr{};
+    bool video = false, busy = false;
+    bool lock = false;   // "Lock" box: keep the width : height shape
+    double aspect = 0;   // that shape, taken when the box is ticked
+    int dragMask = 0;  // 1 left, 2 right, 4 top, 8 bottom
+    bool moving = false;
+    POINT moveStart{};
+    RECT moveRect{}, dragStart{};
+    HWND prevFg = nullptr;
+} SU;
+
+int SetupEdgeThickness() { return std::max(6, Px(6)); }
+
+// Snap to the edges of the monitor and of its work area (taskbar). move: the whole area slides to a
+// line; otherwise only the edges being dragged (mask) are pulled to a line.
+void SnapRect(RECT& r, bool move, int mask = 0) {
+    const RECT work = WorkAreaAt(r);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi);
+    const int xs[4] = {mi.rcMonitor.left, mi.rcMonitor.right, work.left, work.right};
+    const int ys[4] = {mi.rcMonitor.top, mi.rcMonitor.bottom, work.top, work.bottom};
+    const int thr = std::max(10, Px(14));
+    auto pull = [&](int edge, const int* lines) {  // distance to the closest line, 0 if none close enough
+        int best = 0, bd = thr + 1;
+        for (int i = 0; i < 4; ++i) {
+            const int d = lines[i] - edge;
+            if (std::abs(d) < bd) { bd = std::abs(d); best = d; }
+        }
+        return bd <= thr ? best : 0;
+    };
+    if (move) {
+        int dx = pull(r.left, xs), dr = pull(r.right, xs);
+        if (dx == 0 || (dr != 0 && std::abs(dr) < std::abs(dx))) dx = dr;
+        int dy = pull(r.top, ys), db = pull(r.bottom, ys);
+        if (dy == 0 || (db != 0 && std::abs(db) < std::abs(dy))) dy = db;
+        OffsetRect(&r, dx, dy);
+        return;
+    }
+    if (mask & 1) r.left += pull(r.left, xs);
+    if (mask & 2) r.right += pull(r.right, xs);
+    if (mask & 4) r.top += pull(r.top, ys);
+    if (mask & 8) r.bottom += pull(r.bottom, ys);
+}
+
+void SetupUpdateEdits() {
+    if (!SU.wnd) return;
+    SU.busy = true;
+    SetWindowTextW(SU.edW, std::to_wstring(SU.rect.right - SU.rect.left).c_str());
+    SetWindowTextW(SU.edH, std::to_wstring(SU.rect.bottom - SU.rect.top).c_str());
+    SU.busy = false;
+}
+
+void SetupLayout() {
+    const int t = SetupEdgeThickness();
+    const RECT& r = SU.rect;
+    const RECT sides[4] = {{r.left, r.top, r.right, r.top + t},  // inside the area, so it stays on screen at the edges
+                           {r.left, r.bottom - t, r.right, r.bottom},
+                           {r.left, r.top + t, r.left + t, r.bottom - t},
+                           {r.right - t, r.top + t, r.right, r.bottom - t}};
+    for (int i = 0; i < 4; ++i)
+        SetWindowPos(SU.edges[i], HWND_TOPMOST, sides[i].left, sides[i].top, sides[i].right - sides[i].left,
+                     sides[i].bottom - sides[i].top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    RECT wr;
+    GetWindowRect(SU.wnd, &wr);
+    const int bw = wr.right - wr.left, bh = wr.bottom - wr.top;
+    const RECT work = WorkAreaAt(r);
+    int x = std::clamp(static_cast<int>(r.left), static_cast<int>(work.left), static_cast<int>(work.right) - bw);
+    int y = r.bottom + t + Px(6);
+    if (y + bh > work.bottom) y = r.top - t - Px(6) - bh;
+    if (y < work.top) y = r.bottom - bh - Px(8);
+    SetWindowPos(SU.wnd, HWND_TOPMOST, x, y, bw, bh, SWP_NOACTIVATE);
+}
+
+void SetupClose() {
+    for (HWND& e : SU.edges) {
+        if (e) DestroyWindow(e);
+        e = nullptr;
+    }
+    if (SU.wnd) DestroyWindow(SU.wnd);
+    SU.wnd = SU.edW = SU.edH = nullptr;
+    SU.dragMask = 0;
+    SU.moving = false;
+}
+
+int ReadEdit(HWND e) {
+    wchar_t s[16];
+    GetWindowTextW(e, s, 16);
+    return _wtoi(s);
+}
+
+// The typed width and height become the area's size (kept on screen), the top left corner staying put.
+void SetupApplyEdits(int changed = 0) {
+    int w = ReadEdit(SU.edW), h = ReadEdit(SU.edH);
+    const int vw = SU.vr.right - SU.vr.left, vh = SU.vr.bottom - SU.vr.top;
+    RECT& r = SU.rect;
+    if (SU.lock && SU.aspect > 0 && changed) {  // locked shape: the other side follows
+        if (changed == IDC_SETW) h = static_cast<int>(std::lround(w / SU.aspect));
+        else w = static_cast<int>(std::lround(h * SU.aspect));
+        if (w > vw || h > vh) {  // too big for the screen: scale both down
+            const double f = std::min(static_cast<double>(vw) / w, static_cast<double>(vh) / h);
+            w = static_cast<int>(w * f);
+            h = static_cast<int>(h * f);
+        }
+        SU.busy = true;
+        if (changed == IDC_SETW) SetWindowTextW(SU.edH, std::to_wstring(h).c_str());
+        else SetWindowTextW(SU.edW, std::to_wstring(w).c_str());
+        SU.busy = false;
+    }
+    if (w >= kMinSide && w <= vw) {
+        r.left = std::clamp(static_cast<int>(r.left), static_cast<int>(SU.vr.left), static_cast<int>(SU.vr.right) - w);
+        r.right = r.left + w;
+    }
+    if (h >= kMinSide && h <= vh) {
+        r.top = std::clamp(static_cast<int>(r.top), static_cast<int>(SU.vr.top), static_cast<int>(SU.vr.bottom) - h);
+        r.bottom = r.top + h;
+    }
+    SetupLayout();
+}
+
+void SetupGo() {
+    if (!SU.wnd) return;
+    // The area as set up is used exactly as it is; no window is brought forward (what is behind it stays).
+    const RECT r = SU.rect;
+    const bool video = SU.video;
+    SetupClose();
+    Recorder_Start(r, video);
+}
+
+int EdgeMask(HWND h, POINT p) {
+    const int idx = static_cast<int>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    RECT wr;
+    GetWindowRect(h, &wr);
+    const int c = SetupEdgeThickness() * 2;
+    if (idx == 2) return 1;
+    if (idx == 3) return 2;
+    int m = idx == 0 ? 4 : 8;
+    if (p.x < wr.left + c) m |= 1;
+    else if (p.x >= wr.right - c) m |= 2;
+    return m;
+}
+
+LRESULT CALLBACK EdgeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SETCURSOR: {
+        POINT p;
+        GetCursorPos(&p);
+        const int m = EdgeMask(h, p);
+        const wchar_t* c = (m == 5 || m == 10) ? IDC_SIZENWSE : (m == 6 || m == 9) ? IDC_SIZENESW : (m & 3) ? IDC_SIZEWE : IDC_SIZENS;
+        SetCursor(LoadCursorW(nullptr, c));
+        return TRUE;
+    }
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_LBUTTONDOWN: {
+        POINT p;
+        GetCursorPos(&p);
+        SU.dragMask = EdgeMask(h, p);
+        SU.dragStart = SU.rect;
+        SetCapture(h);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (SU.dragMask && GetCapture() == h) {
+            POINT p;
+            GetCursorPos(&p);
+            RECT& r = SU.rect;
+            if (SU.dragMask & 1) r.left = std::clamp(static_cast<int>(p.x), static_cast<int>(SU.vr.left), static_cast<int>(r.right) - kMinSide);
+            if (SU.dragMask & 2) r.right = std::clamp(static_cast<int>(p.x), static_cast<int>(r.left) + kMinSide, static_cast<int>(SU.vr.right));
+            if (SU.dragMask & 4) r.top = std::clamp(static_cast<int>(p.y), static_cast<int>(SU.vr.top), static_cast<int>(r.bottom) - kMinSide);
+            if (SU.dragMask & 8) r.bottom = std::clamp(static_cast<int>(p.y), static_cast<int>(r.top) + kMinSide, static_cast<int>(SU.vr.bottom));
+            if (SU.lock || GetKeyState(VK_SHIFT) < 0) {  // Lock box or Shift: keep the shape
+                const RECT o = SU.dragStart;
+                const double ow = o.right - o.left, oh = o.bottom - o.top, aspect = SU.lock && SU.aspect > 0 ? SU.aspect : ow / oh;
+                const int mk = SU.dragMask;
+                const bool hor = (mk & 3) != 0, ver = (mk & 12) != 0;
+                double w = r.right - r.left, h = r.bottom - r.top;
+                if (hor && (!ver || std::abs(w - ow) / ow >= std::abs(h - oh) / oh)) h = w / aspect;
+                else w = h * aspect;
+                const bool anchorRight = (mk & 1) != 0, anchorBottom = (mk & 4) != 0;
+                const double maxW = anchorRight ? o.right - SU.vr.left : SU.vr.right - o.left;
+                const double maxH = anchorBottom ? o.bottom - SU.vr.top : SU.vr.bottom - o.top;
+                const double f = std::min({1.0, maxW / w, maxH / h});
+                w = std::max<double>(kMinSide, w * f);
+                h = std::max<double>(kMinSide, h * f);
+                const int iw = static_cast<int>(std::lround(w)), ih = static_cast<int>(std::lround(h));
+                r.left = anchorRight ? o.right - iw : o.left;
+                r.right = r.left + iw;
+                r.top = anchorBottom ? o.bottom - ih : o.top;
+                r.bottom = r.top + ih;
+            } else {
+                SnapRect(r, false, SU.dragMask);
+            }
+            SetupLayout();
+            SetupUpdateEdits();
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        SU.dragMask = 0;
+        if (GetCapture() == h) ReleaseCapture();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// Tab / Shift+Tab move between the setup controls (there is no dialog loop to do it). ref 1 = a button:
+// it only gets the Tab handling, its Enter and Esc stay as they are.
+LRESULT CALLBACK SetupEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+    if (wp == VK_TAB || (msg == WM_CHAR && wp == L'\t')) {
+        if (msg == WM_KEYDOWN) {
+            if (HWND next = GetNextDlgTabItem(SU.wnd, h, GetKeyState(VK_SHIFT) < 0)) {
+                SetFocus(next);
+                wchar_t cls[16];
+                GetClassNameW(next, cls, 16);
+                if (!_wcsicmp(cls, L"Edit")) SendMessageW(next, EM_SETSEL, 0, -1);
+            }
+        }
+        if (msg == WM_KEYDOWN || msg == WM_CHAR) return 0;
+    }
+    if (ref == 0 && (msg == WM_KEYDOWN || msg == WM_CHAR) && (wp == VK_RETURN || wp == VK_ESCAPE)) {
+        if (msg == WM_KEYDOWN) {
+            if (wp == VK_RETURN) SetupGo();
+            else SetupClose();
+        }
+        return 0;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+LRESULT CALLBACK SetupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND: {
+        RECT rc;
+        GetClientRect(h, &rc);
+        FillRect(reinterpret_cast<HDC>(wp), &rc, Theme_Brush(Pal().window));
+        return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, Pal().text2);
+        HGDIOBJ old = SelectObject(dc, Fluent_Font(kTypeBody, BarDpi()));
+        HBRUSH dot = CreateSolidBrush(Pal().text2);  // grip: 2 x 3 dots, then "Move"
+        for (int cx = 0; cx < 2; ++cx)
+            for (int cy = 0; cy < 3; ++cy) {
+                const int d = std::max(2, Px(3)), x = Px(10) + cx * Px(6), y = Px(15) + cy * Px(9);
+                const RECT dr{x, y, x + d, y + d};
+                FillRect(dc, &dr, dot);
+            }
+        DeleteObject(dot);
+        RECT tr{Px(28), 0, Px(68), Px(52)};
+        DrawTextW(dc, L"Move", -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+        SelectObject(dc, old);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {  // the bar itself drags the area
+            POINT p;
+            GetCursorPos(&p);
+            ScreenToClient(h, &p);
+            if (!ChildWindowFromPoint(h, p) || ChildWindowFromPoint(h, p) == h) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        GetCursorPos(&SU.moveStart);
+        SU.moveRect = SU.rect;
+        SU.moving = true;
+        SetCapture(h);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (SU.moving && GetCapture() == h) {
+            POINT p;
+            GetCursorPos(&p);
+            const int w = SU.moveRect.right - SU.moveRect.left, hh = SU.moveRect.bottom - SU.moveRect.top;
+            const int x = std::clamp(static_cast<int>(SU.moveRect.left) + static_cast<int>(p.x - SU.moveStart.x),
+                                     static_cast<int>(SU.vr.left), static_cast<int>(SU.vr.right) - w);
+            const int y = std::clamp(static_cast<int>(SU.moveRect.top) + static_cast<int>(p.y - SU.moveStart.y),
+                                     static_cast<int>(SU.vr.top), static_cast<int>(SU.vr.bottom) - hh);
+            SU.rect = {x, y, x + w, y + hh};
+            SnapRect(SU.rect, true);
+            SetupLayout();
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        SU.moving = false;
+        if (GetCapture() == h) ReleaseCapture();
+        return 0;
+    case WM_COMMAND: {
+        const int id = LOWORD(wp);
+        if (id == IDC_SETREC) SetupGo();
+        else if (id == IDC_SETCANCEL) SetupClose();
+        else if (id == IDC_SETLOCK && HIWORD(wp) == BN_CLICKED) {  // keep the shape the area has now
+            SU.lock = SendMessageW(reinterpret_cast<HWND>(lp), BM_GETCHECK, 0, 0) == BST_CHECKED;
+            SU.aspect = static_cast<double>(SU.rect.right - SU.rect.left) / std::max<LONG>(1, SU.rect.bottom - SU.rect.top);
+        } else if ((id == IDC_SETW || id == IDC_SETH) && HIWORD(wp) == EN_CHANGE && !SU.busy) SetupApplyEdits(id);
+        else if ((id == IDC_SETW || id == IDC_SETH) && HIWORD(wp) == EN_KILLFOCUS) SetupUpdateEdits();
+        return 0;
+    }
+    case WM_CLOSE:
+        SetupClose();
+        return 0;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        SetBkMode(reinterpret_cast<HDC>(wp), TRANSPARENT);
+        SetTextColor(reinterpret_cast<HDC>(wp), Pal().text);
+        return reinterpret_cast<LRESULT>(Theme_Brush(Pal().window));
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
 void RegisterClasses() {
     static bool done = false;
     if (done) return;
@@ -1076,6 +1400,15 @@ void RegisterClasses() {
     wc.lpfnWndProc = BarProc;
     wc.lpszClassName = kBarClass;
     RegisterClassExW(&wc);
+    wc.style = 0;
+    wc.lpfnWndProc = SetupProc;
+    wc.lpszClassName = kSetupClass;
+    RegisterClassExW(&wc);
+    wc.lpfnWndProc = EdgeProc;
+    wc.lpszClassName = kEdgeClass;
+    wc.hbrBackground = CreateSolidBrush(kRed);
+    RegisterClassExW(&wc);
+    wc.hbrBackground = nullptr;
     wc.style = 0;
     wc.lpfnWndProc = DefWindowProcW;
     wc.lpszClassName = kBorderClass;
@@ -1094,10 +1427,10 @@ void ShowRecordingWindows(const RECT& r) {
     const DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     // Border just outside the area.
     const int t = std::max(2, Px(2));
-    const RECT sides[4] = {{r.left - t, r.top - t, r.right + t, r.top},
-                           {r.left - t, r.bottom, r.right + t, r.bottom + t},
-                           {r.left - t, r.top, r.left, r.bottom},
-                           {r.right, r.top, r.right + t, r.bottom}};
+    const RECT sides[4] = {{r.left, r.top, r.right, r.top + t},  // inside the area (excluded from the recording)
+                           {r.left, r.bottom - t, r.right, r.bottom},
+                           {r.left, r.top + t, r.left + t, r.bottom - t},
+                           {r.right - t, r.top + t, r.right, r.bottom - t}};
     for (int i = 0; i < 4; ++i) {
         const RECT& s = sides[i];
         R.borders[i] = CreateWindowExW(ex | WS_EX_LAYERED | WS_EX_TRANSPARENT, kBorderClass, L"", WS_POPUP, s.left, s.top,
@@ -1184,9 +1517,76 @@ void Recorder_Start(const RECT& area, bool video) {
     R.rec->thread = std::thread(CaptureLoop, R.rec.get(), R.bar, 150);
 }
 
-bool Recorder_Active() { return R.rec != nullptr; }
+// The area was picked: show it with drag handles and a width x height box, and wait for Record.
+void Recorder_Prepare(const RECT& area, bool video) {
+    if (R.rec || SU.wnd) return;
+    if (TestMode() && GetEnvironmentVariableW(L"CANIVETE_REC_SETUP", nullptr, 0) == 0) {  // tests record at once
+        Recorder_Start(area, video);
+        return;
+    }
+    RegisterClasses();
+    SU.rect = area;
+    SU.vr = VirtualScreenRect();
+    SU.video = video;
+    SU.moving = false;
+    SU.dragMask = 0;
+    SU.lock = false;
+    SU.aspect = 0;
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    SU.prevFg = (fg && pid != GetCurrentProcessId()) ? fg : nullptr;
+    const UINT dpi = DpiAt(area);
+    R.scale = dpi / 96.0;
+    const DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+    for (int i = 0; i < 4; ++i) {
+        SU.edges[i] = CreateWindowExW(ex | WS_EX_NOACTIVATE | WS_EX_LAYERED, kEdgeClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr,
+                                      nullptr, g_hinst, nullptr);
+        SetWindowLongPtrW(SU.edges[i], GWLP_USERDATA, i);
+        SetLayeredWindowAttributes(SU.edges[i], 0, 220, LWA_ALPHA);
+    }
+    const int bw = Px(534), bh = Px(52);
+    SU.wnd = CreateWindowExW(ex, kSetupClass, video ? L"Canivete video setup" : L"Canivete GIF setup", WS_POPUP, 0, 0, bw, bh,
+                             nullptr, nullptr, g_hinst, nullptr);
+    HFONT font = Fluent_Font(kTypeBody, dpi);
+    auto add = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int w, int id) {
+        HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, Px(x), Px(11), Px(w), Px(30), SU.wnd,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_hinst, nullptr);
+        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        return c;
+    };
+    SU.edW = add(WC_EDITW, L"", WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, 70, 60, IDC_SETW);
+    add(WC_STATICW, L"×", SS_CENTER | SS_CENTERIMAGE, 132, 18, 0);
+    SU.edH = add(WC_EDITW, L"", WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL, 152, 60, IDC_SETH);
+    add(WC_STATICW, L"px", SS_LEFT | SS_CENTERIMAGE, 218, 24, 0);
+    add(WC_BUTTONW, L"Lock", WS_TABSTOP | BS_AUTOCHECKBOX, 246, 60, IDC_SETLOCK);
+    add(WC_BUTTONW, L"Record", WS_TABSTOP | BS_PUSHBUTTON, 314, 100, IDC_SETREC);
+    add(WC_BUTTONW, L"Cancel", WS_TABSTOP | BS_PUSHBUTTON, 422, 100, IDC_SETCANCEL);
+    for (HWND e : {SU.edW, SU.edH}) {
+        SendMessageW(e, EM_LIMITTEXT, 5, 0);
+        SetWindowSubclass(e, SetupEditProc, 1, 0);
+    }
+    for (int id : {IDC_SETLOCK, IDC_SETREC, IDC_SETCANCEL})
+        SetWindowSubclass(GetDlgItem(SU.wnd, id), SetupEditProc, 1, 1);
+    SetupUpdateEdits();
+    Theme_Window(SU.wnd);
+    Fluent_StylePopup(SU.wnd);
+    ShowWindow(SU.wnd, SW_SHOW);
+    SetupLayout();
+    SetForegroundWindow(SU.wnd);
+    SetFocus(SU.edW);
+    SendMessageW(SU.edW, EM_SETSEL, 0, -1);
+    Log(L"%s setup: %dx%d at %d,%d", video ? L"Video" : L"GIF", area.right - area.left, area.bottom - area.top, area.left,
+        area.top);
+}
+
+bool Recorder_Active() { return R.rec != nullptr || SU.wnd != nullptr; }
 
 void Recorder_Stop() {
+    if (SU.wnd) {  // the hotkey again, while the area is being adjusted: cancel
+        SetupClose();
+        return;
+    }
     if (R.save) {
         SetForegroundWindow(R.save);
         return;
@@ -1197,6 +1597,7 @@ void Recorder_Stop() {
 HWND Recorder_Window() { return R.save; }
 
 void Recorder_Shutdown() {
+    SetupClose();
     if (R.save) DestroyWindow(R.save);  // joins the encoders, deletes temp files
     if (R.rec) {
         R.rec->cancelled = true;

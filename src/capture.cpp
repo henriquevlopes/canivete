@@ -370,7 +370,7 @@ void Finish() {
         Log(L"%s area %dx%d at %d,%d", S.forVideo ? L"Video" : L"GIF", r.right - r.left, r.bottom - r.top, r.left, r.top);
         const bool video = S.forVideo;
         Close();
-        Recorder_Start(r, video);
+        Recorder_Prepare(r, video);
         return;
     }
     if (S.forText) {
