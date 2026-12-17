@@ -1,5 +1,7 @@
 # Canivete
 
+[![Build](https://github.com/henriquevlopes/canivete/actions/workflows/build.yml/badge.svg)](https://github.com/henriquevlopes/canivete/actions/workflows/build.yml)
+
 A small toolbox for Windows that lives in the tray (Portuguese *canivete* = pocket knife). One light
 native app, no runtimes: press a hotkey, get the job done, back to work.
 
@@ -40,3 +42,29 @@ Updates: a green dot appears on the tray icon when a new version is ready. Right
 | Ctrl+Shift+PrtSc | Record a GIF (press again to stop) |
 | Shift+PrtSc | Record a video (press again to stop) |
 | Ctrl+Alt+PrtSc | Pause / resume the recording |
+
+## Build from source
+
+Windows 10/11 x64 with **Visual Studio 2026** (*Desktop development with C++*) and **CMake 3.25+**:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release
+```
+
+The result is one file, `build\Release\Canivete.exe`. No other setup is needed: Remove background
+downloads ONNX Runtime and its model on first use (checked by SHA-256). Details, tests and how to
+send a change are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. Please open an issue first (one per change) and
+read [CONTRIBUTING.md](CONTRIBUTING.md). The design and goals are in [PLAN.md](PLAN.md).
+
+## License
+
+Not chosen yet (see issue #7).
+
+Third-party: the ONNX Runtime C header in `third_party/onnxruntime` (MIT, see its LICENSE). Remove
+background downloads ONNX Runtime, DirectML and the BiRefNet model on first use; each comes under its
+own license.

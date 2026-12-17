@@ -32,11 +32,9 @@ Canivete uses only what Windows already has built in.
   - **WASAPI**: desktop sound + microphone
   - **IFileOperation**: renaming with Explorer undo (Ctrl+Z)
 - Settings in one INI file: `%APPDATA%\Canivete\settings.ini`. Settings window = plain Win32 dialog.
-- Personal use only, never sold or shared, so code from all three may be reused freely
-  (PowerToys MIT, ShareX/OBS GPL; the GPL only matters when distributing). Most useful pieces:
-  PowerRename engine (C++, drop-in), OBS hybrid-MP4 muxer (C, crash-safe recordings), OBS cursor
-  capture and NV12 shaders, ShareX GIF palette + dirty-rectangle encoder (C#, port to C++).
-  Keep a NOTICES file listing where each piece came from.
+- The repo is public and open to contributors (since 2026-12). Studying how PowerToys (MIT), ShareX
+  and OBS (GPL) do things is fine, but only copy code whose license fits Canivete's, and list any
+  copied piece and its license in a NOTICES file.
 
 ## App shell (phase 0)
 
