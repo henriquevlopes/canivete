@@ -1,8 +1,9 @@
 // GIF recording, the part without windows: the recording file (only the screen tiles that changed
 // since the last frame) and the GIF encoder that turns it into a small file.
 //
-// Recording file: "CGF1", int32 width, int32 height, then records
-//   uint32 time in ms, uint32 tile count, per tile: uint16 x, y, w, h + w*h BGRX pixels.
+// Recording file: "CGF2", int32 width, int32 height, then records
+//   uint32 time in ms, uint32 tile count, per tile: uint16 x, y, w, h + w*h BGR pixels (3 bytes;
+//   "CGF1" files had 4-byte BGRX pixels and are still read).
 // The first record holds the whole picture; the last one has tile count kEndMark (the stop time).
 //
 // Encoder: one palette for the whole GIF (Wu's color cube cuts on a 5-bit histogram, refined by
@@ -45,6 +46,8 @@ constexpr int kTile = 32;
 struct Reader {
     FILE* f = nullptr;
     int w = 0, h = 0;
+    bool bgr = false;          // CGF2: 3 bytes a pixel
+    std::vector<uint8_t> row;  // one tile row read from a CGF2 file
     ~Reader() {
         if (f) fclose(f);
     }
@@ -53,7 +56,10 @@ struct Reader {
         setvbuf(f, nullptr, _IOFBF, 1 << 20);
         char magic[4];
         int32_t wh[2];
-        if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "CGF1", 4) || fread(wh, 4, 2, f) != 2) return false;
+        if (fread(magic, 1, 4, f) != 4) return false;
+        if (!memcmp(magic, "CGF2", 4)) bgr = true;
+        else if (memcmp(magic, "CGF1", 4)) return false;
+        if (fread(wh, 4, 2, f) != 2) return false;
         w = wh[0];
         h = wh[1];
         return w > 0 && h > 0 && w <= 16384 && h <= 16384;
@@ -78,9 +84,17 @@ struct Reader {
             if (fread(r, 2, 4, f) != 4) return false;
             const int x = r[0], y = r[1], tw = r[2], th = r[3];
             if (x + tw > w || y + th > h) return false;
-            for (int row = 0; row < th; ++row)
-                if (fread(&canvas[static_cast<size_t>(y + row) * w + x], 4, tw, f) != static_cast<size_t>(tw))
-                    return false;
+            for (int r2 = 0; r2 < th; ++r2) {
+                uint32_t* dst = &canvas[static_cast<size_t>(y + r2) * w + x];
+                if (!bgr) {
+                    if (fread(dst, 4, tw, f) != static_cast<size_t>(tw)) return false;
+                    continue;
+                }
+                row.resize(static_cast<size_t>(tw) * 3);
+                if (fread(row.data(), 3, tw, f) != static_cast<size_t>(tw)) return false;
+                for (int k = 0; k < tw; ++k)
+                    dst[k] = row[k * 3] | (row[k * 3 + 1] << 8) | (static_cast<uint32_t>(row[k * 3 + 2]) << 16);
+            }
             tile(x, y, tw, th);
         }
         return true;
@@ -521,7 +535,7 @@ bool GifWriter::Open(const std::wstring& path, int width, int height) {
     w_ = width;
     h_ = height;
     prev_.clear();
-    fwrite("CGF1", 1, 4, f_);
+    fwrite("CGF2", 1, 4, f_);
     const int32_t wh[2] = {w_, h_};
     fwrite(wh, 4, 2, f_);
     bytes_ = 12;
@@ -555,12 +569,19 @@ void GifWriter::Frame(uint32_t timeMs, const uint32_t* px) {
     for (const T& t : tiles) {
         fwrite(&t, 2, 4, f_);
         bytes_ += 8;
+        row_.resize(static_cast<size_t>(t.w) * 3);
         for (int row = 0; row < t.h; ++row) {
             const size_t o = static_cast<size_t>(t.y + row) * w_ + t.x;
-            fwrite(px + o, 4, t.w, f_);
+            for (int i = 0; i < t.w; ++i) {
+                const uint32_t p = px[o + i];
+                row_[i * 3] = static_cast<uint8_t>(p);
+                row_[i * 3 + 1] = static_cast<uint8_t>(p >> 8);
+                row_[i * 3 + 2] = static_cast<uint8_t>(p >> 16);
+            }
+            fwrite(row_.data(), 3, t.w, f_);
             memcpy(&prev_[o], px + o, t.w * 4);
         }
-        bytes_ += static_cast<uint64_t>(t.w) * t.h * 4;
+        bytes_ += static_cast<uint64_t>(t.w) * t.h * 3;
     }
 }
 

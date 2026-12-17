@@ -31,7 +31,8 @@ constexpr UINT WM_REC_DONE = WM_APP + 40;     // capture thread finished; wParam
 constexpr UINT WM_GIF_ENCODED = WM_APP + 41;  // wParam = preset index
 constexpr int kFrameMs = 40;                  // 25 frames a second, the most any preset uses
 constexpr int kVideoFps = 30;
-constexpr uint64_t kMaxBytes = 4ull << 30;    // the recording stops itself at 4 GB of changes
+constexpr uint64_t kMaxBytes = 12ull << 30;   // a GIF recording stops itself at 12 GB of changes (or when the disk is nearly full)
+constexpr uint64_t kKeepFree = 2ull << 30;    // ... leaving this much free on the disk
 constexpr COLORREF kRed = RGB(232, 44, 56);
 constexpr DWORD kExcludeFromCapture = 0x11;   // WDA_EXCLUDEFROMCAPTURE
 enum {
@@ -69,6 +70,7 @@ struct Recording {
     std::wstring error;  // video: what went wrong
     std::wstring soundInfo;  // video: what sound was recorded, for the log
     uint64_t frames = 0, dropped = 0;
+    uint64_t maxBytes = kMaxBytes;  // GIF: the recording stops itself past this size
     std::thread thread;
     std::atomic<bool> stop{false};
     std::atomic<bool> started{false};
@@ -220,6 +222,20 @@ void DrawFake(Dib& d, double t, double wall) {
     SetBkMode(d.dc, TRANSPARENT);
     SetTextColor(d.dc, RGB(0, 0, 0));
     TextOutW(d.dc, 10, 10, s, static_cast<int>(wcslen(s)));
+    static const bool noise = [] {  // tests: every pixel changes every frame (like a game)
+        wchar_t v[8];
+        return GetEnvironmentVariableW(L"CANIVETE_GIF_FAKE", v, 8) > 0 && !_wcsicmp(v, L"noise");
+    }();
+    if (noise) {
+        GdiFlush();
+        uint32_t rnd = static_cast<uint32_t>(wall * 1000) | 1;
+        for (size_t i = 0, n = static_cast<size_t>(d.w) * d.h; i < n; ++i) {
+            rnd ^= rnd << 13;
+            rnd ^= rnd >> 17;
+            rnd ^= rnd << 5;
+            d.bits[i] = rnd & 0xFFFFFF;
+        }
+    }
     const int fs = std::min(32, std::min(d.w, d.h) / 4);
     RECT flash{d.w - fs, 0, d.w, fs};
     SetDCBrushColor(d.dc, std::fmod(wall, 1000.0) < 100 ? RGB(255, 255, 255) : RGB(0, 0, 0));
@@ -436,7 +452,7 @@ void CaptureLoop(Recording* rec, HWND notify, int delayMs) {
                 continue;
             }
             rec->writer.Frame(static_cast<uint32_t>(t), d.bits);
-            if (rec->writer.Bytes() > kMaxBytes) {
+            if (rec->writer.Bytes() > rec->maxBytes) {
                 full = true;
                 break;
             }
@@ -906,7 +922,13 @@ void RecordingDone(bool full) {
         return;
     }
     Log(L"GIF recording stopped: %u ms, %llu KB of changes", R.rec->durationMs, R.rec->writer.Bytes() / 1024);
-    if (full) Tray_Notify(L"GIF recording stopped", L"It got very large (4 GB of screen changes), so it stopped itself.");
+    if (full) {
+        Log(L"GIF recording hit the size limit (%s)", SizeText(R.rec->maxBytes).c_str());
+        Tray_Notify(L"GIF recording stopped",
+                    (L"The screen changed too much (" + SizeText(R.rec->writer.Bytes()) +
+                     L" of changes), so it stopped itself. For games or full-screen video, record a video instead.")
+                        .c_str());
+    }
     OpenSaveWindow();
 }
 
@@ -1513,6 +1535,14 @@ std::unique_ptr<Recording> NewRecording(const RECT& r, bool video) {
     rec->meta.img.w = r.right - r.left;
     rec->meta.img.h = r.bottom - r.top;
     if (!video && !rec->writer.Open(rec->file, r.right - r.left, r.bottom - r.top)) return nullptr;
+    if (!video) {  // the recording may use the disk down to kKeepFree, up to kMaxBytes
+        ULARGE_INTEGER avail{};
+        if (GetDiskFreeSpaceExW(TempFolder().c_str(), &avail, nullptr, nullptr))
+            rec->maxBytes = std::clamp(avail.QuadPart > kKeepFree ? avail.QuadPart - kKeepFree : 0, 256ull << 20, kMaxBytes);
+        wchar_t mb[16];
+        if (TestMode() && GetEnvironmentVariableW(L"CANIVETE_GIF_MAX_MB", mb, 16) > 0)
+            rec->maxBytes = static_cast<uint64_t>(_wtoi(mb)) << 20;
+    }
     ReadTestHooks(*rec);
     return rec;
 }

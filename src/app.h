@@ -345,7 +345,7 @@ struct GifPreset {
 constexpr int kGifPresetCount = 3;
 extern const GifPreset kGifPresets[kGifPresetCount];
 
-// Writes a recording: each frame stores only the 32x32 tiles that changed.
+// Writes a recording: each frame stores only the 32x32 tiles that changed (3 bytes a pixel).
 class GifWriter {
 public:
     bool Open(const std::wstring& path, int width, int height);
@@ -359,6 +359,7 @@ private:
     int w_ = 0, h_ = 0;
     uint64_t bytes_ = 0;
     std::vector<uint32_t> prev_;
+    std::vector<uint8_t> row_;  // one tile row as BGR, for writing
 };
 
 // fromMs / toMs: only that part of the recording (trim), in recording time.
