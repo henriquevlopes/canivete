@@ -131,3 +131,8 @@ You can ignore it, or use it if you work with one.
 ## Code of conduct
 
 Be kind and constructive. See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+## License
+
+Canivete is under the [MIT license](LICENSE). By sending a pull request you agree that your
+contribution is licensed the same way.

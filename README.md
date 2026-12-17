@@ -63,7 +63,7 @@ read [CONTRIBUTING.md](CONTRIBUTING.md). The design and goals are in [PLAN.md](P
 
 ## License
 
-Not chosen yet (see issue #7).
+[MIT](LICENSE). Contributions are accepted under the same license.
 
 Third-party: the ONNX Runtime C header in `third_party/onnxruntime` (MIT, see its LICENSE). Remove
 background downloads ONNX Runtime, DirectML and the BiRefNet model on first use; each comes under its
