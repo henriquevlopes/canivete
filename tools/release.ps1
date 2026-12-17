@@ -40,3 +40,19 @@ $rc = $LASTEXITCODE
 Remove-Item $tmp
 if ($rc -ne 0) { throw 'gh release create failed' }
 "Released $tag ($hash)"
+
+# The project board: what was waiting in "Ready for release" is out now, so it moves to Done.
+$owner = $repo.Split('/')[0]
+$items = gh project item-list 2 --owner $owner --format json --limit 500 2>$null | ConvertFrom-Json
+$field = gh project field-list 2 --owner $owner --format json 2>$null | ConvertFrom-Json
+$project = gh project view 2 --owner $owner --format json 2>$null | ConvertFrom-Json
+$status = $field.fields | Where-Object { $_.name -eq 'Status' }
+$done = ($status.options | Where-Object { $_.name -eq 'Done' }).id
+if (-not $items -or -not $project -or -not $done) {
+    Write-Warning 'Board not updated (gh needs the project scope: gh auth refresh -s project). Move "Ready for release" items to Done by hand.'
+} else {
+    foreach ($it in $items.items | Where-Object { $_.status -eq 'Ready for release' }) {
+        gh project item-edit --project-id $project.id --id $it.id --field-id $status.id --single-select-option-id $done | Out-Null
+        if ($LASTEXITCODE -eq 0) { "Board: Done - $($it.title)" } else { Write-Warning "Board: couldn't move $($it.title)" }
+    }
+}

@@ -20,7 +20,8 @@ Windows 11 (Fluent) look, in light and dark theme. [PLAN.md](PLAN.md) has the de
   `Screenshot`, `Editor`, `GIF/Video`, `OCR`, `Image`, `Uploads`, `Maintenance`, `General`.
 - Work in progress is tracked on the
   [project board](https://github.com/users/henriquevlopes/projects/2)
-  (Inbox, To do, In progress, Done).
+  (Inbox, To do, In progress, Ready for release, Done). A merged pull request puts its issue in
+  Ready for release; it moves to Done when a release that contains it ships.
 
 ## Build
 
