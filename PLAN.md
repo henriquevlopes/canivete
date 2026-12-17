@@ -6,6 +6,10 @@ A single small Windows tray app with only five tools: screenshots, screen record
 color picker, file/folder renamer, image resizer. Built after studying how PowerToys, ShareX and
 OBS do the same jobs (their source code, 2026-11-10).
 
+More context: [docs/product.md](docs/product.md) (product direction and decisions),
+[docs/reference-projects.md](docs/reference-projects.md) (projects worth studying) and
+[docs/research/](docs/research/) (background research).
+
 ## Goals
 
 | | PowerToys | ShareX | Canivete target |
