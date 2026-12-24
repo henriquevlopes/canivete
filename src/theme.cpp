@@ -486,6 +486,12 @@ LRESULT CALLBACK ComboSubclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id
     case WM_ERASEBKGND:
         if (!g_pal.highContrast) return 1;
         break;
+    case WM_THEMECHANGED: {
+        const LRESULT r = DefSubclassProc(h, m, wp, lp);
+        if (HANDLE height = GetPropW(h, kComboHeightProp))
+            Fluent_ComboHeight(h, static_cast<int>(reinterpret_cast<INT_PTR>(height)));
+        return r;
+    }
     case WM_MOUSEMOVE:
         if (!GetPropW(h, kHotProp)) {
             SetPropW(h, kHotProp, reinterpret_cast<HANDLE>(1));
@@ -508,10 +514,120 @@ LRESULT CALLBACK ComboSubclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id
     }
     case WM_NCDESTROY:
         RemovePropW(h, kHotProp);
+        RemovePropW(h, kComboHeightProp);
         RemoveWindowSubclass(h, ComboSubclass, id);
         break;
     }
     return DefSubclassProc(h, m, wp, lp);
+}
+
+// ---- text boxes ----------------------------------------------------------------------------
+
+std::wstring CueOf(HWND h) {
+    wchar_t s[256] = {};
+    return SendMessageW(h, EM_GETCUEBANNER, reinterpret_cast<WPARAM>(s), 256) ? s : L"";
+}
+
+// The hint in an empty text box: Windows draws it in a fixed dark grey, too dim to read in dark mode.
+LRESULT CALLBACK EditSubclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    switch (m) {
+    case WM_PAINT: {
+        if (!g_dark || GetWindowTextLengthW(h)) break;
+        const std::wstring cue = CueOf(h);
+        if (cue.empty()) break;
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc, tr;
+        GetClientRect(h, &rc);
+        SendMessageW(h, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&tr));
+        HBRUSH bg = reinterpret_cast<HBRUSH>(
+            SendMessageW(GetParent(h), WM_CTLCOLOREDIT, reinterpret_cast<WPARAM>(dc), reinterpret_cast<LPARAM>(h)));
+        FillRect(dc, &rc, bg ? bg : Theme_Brush(g_pal.edit));
+        HGDIOBJ old = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(h, WM_GETFONT, 0, 0)));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, IsWindowEnabled(h) ? g_pal.text3 : g_pal.textDis);
+        const DWORD st = static_cast<DWORD>(GetWindowLongW(h, GWL_STYLE));
+        DrawTextW(dc, cue.c_str(), -1, &tr,
+                  DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS |
+                      ((st & ES_CENTER) ? DT_CENTER : (st & ES_RIGHT) ? DT_RIGHT : DT_LEFT));
+        SelectObject(dc, old);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    // Typing the first letter or deleting the last one repaints only part of the box.
+    case WM_CHAR:
+    case WM_KEYDOWN:
+    case WM_SETTEXT:
+    case WM_CUT:
+    case WM_PASTE:
+    case WM_CLEAR:
+    case WM_UNDO:
+    case EM_UNDO:
+    case EM_REPLACESEL: {
+        const bool was = GetWindowTextLengthW(h) == 0;
+        const LRESULT r = DefSubclassProc(h, m, wp, lp);
+        if (g_dark && IsWindow(h) && was != (GetWindowTextLengthW(h) == 0)) InvalidateRect(h, nullptr, TRUE);
+        return r;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS: {
+        const LRESULT r = DefSubclassProc(h, m, wp, lp);
+        if (g_dark && !GetWindowTextLengthW(h)) InvalidateRect(h, nullptr, TRUE);
+        return r;
+    }
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(h, EditSubclass, id);
+        break;
+    }
+    return DefSubclassProc(h, m, wp, lp);
+}
+
+// ---- check boxes in lists --------------------------------------------------------------------
+
+// The two pictures (off, on) of a list's check boxes, in the app's colors. Drawn once over black and
+// once over white: the difference is how see-through each pixel is, so row highlights show behind.
+HIMAGELIST MakeListChecks(UINT dpi) {
+    const int w = Fluent_Px(dpi, 20), h = Fluent_Px(dpi, 16), n = w * 2 * h;
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w * 2, -h, 1, 32, BI_RGB};
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp[2]{};
+    uint32_t* px[2]{};
+    for (int i = 0; i < 2; ++i) {
+        bmp[i] = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&px[i]), nullptr, 0);
+        if (!bmp[i]) continue;
+        HGDIOBJ old = SelectObject(dc, bmp[i]);
+        const RECT all{0, 0, w * 2, h};
+        FillRect(dc, &all, static_cast<HBRUSH>(GetStockObject(i ? WHITE_BRUSH : BLACK_BRUSH)));
+        for (int on = 0; on < 2; ++on) {
+            const int x = on * w + (w - h) / 2;
+            DrawCheckGlyph(dc, {x, 0, x + h, h}, dpi, false, on != 0, false, false, false, true);
+        }
+        SelectObject(dc, old);
+    }
+    GdiFlush();
+    HIMAGELIST il = nullptr;
+    if (px[0] && px[1]) {
+        for (int i = 0; i < n; ++i) {
+            const uint32_t b = px[0][i];
+            const int a = std::clamp(255 - (static_cast<int>(px[1][i] >> 8 & 0xFF) - static_cast<int>(b >> 8 & 0xFF)), 0, 255);
+            auto ch = [&](int s) { return static_cast<uint32_t>(std::min<int>(b >> s & 0xFF, a)) << s; };
+            px[0][i] = static_cast<uint32_t>(a) << 24 | ch(16) | ch(8) | ch(0);
+        }
+        il = ImageList_Create(w, h, ILC_COLOR32, 2, 0);
+        if (il) ImageList_Add(il, bmp[0], nullptr);
+    }
+    for (HBITMAP b : bmp)
+        if (b) DeleteObject(b);
+    DeleteDC(dc);
+    return il;
+}
+
+void SetListChecks(HWND lv) {
+    if (!(ListView_GetExtendedListViewStyle(lv) & LVS_EX_CHECKBOXES)) return;
+    HIMAGELIST il = MakeListChecks(GetDpiForWindow(lv));
+    if (!il) return;
+    if (HIMAGELIST old = ListView_SetImageList(lv, il, LVSIL_STATE)) ImageList_Destroy(old);
 }
 
 // ---- subclasses ----------------------------------------------------------------------------
@@ -572,8 +688,20 @@ LRESULT CALLBACK ListSubclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id,
                 return CDRF_DODEFAULT;
             }
         }
+    } else if (m == WM_THEMECHANGED || m == WM_DPICHANGED_AFTERPARENT) {
+        const LRESULT r = DefSubclassProc(h, m, wp, lp);
+        SetListChecks(h);
+        return r;
     } else if (m == WM_NCDESTROY) {
+        // A list that shares its image lists leaves the check boxes' one to us.
+        HIMAGELIST checks = (ListView_GetExtendedListViewStyle(h) & LVS_EX_CHECKBOXES) &&
+                                    (GetWindowLongW(h, GWL_STYLE) & LVS_SHAREIMAGELISTS)
+                                ? ListView_GetImageList(h, LVSIL_STATE)
+                                : nullptr;
         RemoveWindowSubclass(h, ListSubclass, id);
+        const LRESULT r = DefSubclassProc(h, m, wp, lp);
+        if (checks) ImageList_Destroy(checks);
+        return r;
     }
     return DefSubclassProc(h, m, wp, lp);
 }
@@ -636,9 +764,10 @@ void ThemeControl(HWND c) {
         SetWindowSubclass(c, StaticSubclass, 1, 0);
     } else if (!_wcsicmp(cls, WC_EDITW)) {
         SetTheme(c, (style & ES_MULTILINE) ? L"DarkMode_Explorer" : L"DarkMode_CFD");
+        if (!(style & ES_MULTILINE)) SetWindowSubclass(c, EditSubclass, 1, 0);
     } else if (!_wcsicmp(cls, WC_COMBOBOXW)) {
+        if ((style & 3) == CBS_DROPDOWNLIST) SetWindowSubclass(c, ComboSubclass, 1, 0);  // before the theme: it keeps the height
         SetTheme(c, L"DarkMode_CFD");
-        if ((style & 3) == CBS_DROPDOWNLIST) SetWindowSubclass(c, ComboSubclass, 1, 0);
         COMBOBOXINFO ci{sizeof(ci)};
         if (GetComboBoxInfo(c, &ci) && ci.hwndList) SetTheme(ci.hwndList, L"DarkMode_Explorer");
     } else if (!_wcsicmp(cls, WC_LISTBOXW) || !_wcsicmp(cls, UPDOWN_CLASSW) || !_wcsicmp(cls, WC_SCROLLBARW) ||
@@ -655,6 +784,7 @@ void ThemeControl(HWND c) {
         ListView_SetTextBkColor(c, g_pal.card);
         ListView_SetTextColor(c, g_pal.text);
         SetWindowSubclass(c, ListSubclass, 1, 0);
+        SetListChecks(c);
     }
 }
 

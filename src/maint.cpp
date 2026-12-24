@@ -367,6 +367,20 @@ void MakeFonts() {
     MakeDots();
 }
 
+// The height a label's text needs at this width (device pixels in, 96-DPI pixels out).
+int TextHeight(int id, int w) {
+    HWND c = Item(id);
+    std::wstring t(GetWindowTextLengthW(c), L'\0');
+    GetWindowTextW(c, t.data(), static_cast<int>(t.size()) + 1);
+    HDC dc = GetDC(c);
+    HGDIOBJ old = SelectObject(dc, U.font);
+    RECT r{0, 0, w, 0};
+    DrawTextW(dc, t.c_str(), -1, &r, DT_LEFT | DT_WORDBREAK | DT_EXPANDTABS | DT_NOPREFIX | DT_CALCRECT);
+    SelectObject(dc, old);
+    ReleaseDC(c, dc);
+    return MulDiv(r.bottom, 96, static_cast<int>(U.dpi)) + 2;
+}
+
 void Layout() {
     if (!U.hwnd) return;
     RECT rc;
@@ -427,9 +441,10 @@ void Layout() {
     put(IDC_UPRESTORE, L, rowY + 4, 260, 24);
     put(IDC_UPREBOOTBTN, R - 140, rowY, 140, kCtlH);
     put(IDC_UPREBOOT, L + 270, rowY + 6, R - 148 - L - 270 - 8, 20);
-    const int gpuY = rowY - 56;
+    const int gpuH = std::max(44, TextHeight(IDC_UPGPU, Px(CW - 196)));
+    const int gpuY = rowY - gpuH - 12;
     put(IDC_UPGPUBTN, R - 180, gpuY + 6, 180, kCtlH);
-    put(IDC_UPGPU, L, gpuY, CW - 196, 44);
+    put(IDC_UPGPU, L, gpuY, CW - 196, gpuH);
     card(kUpdates, IDC_LIST0 + kUpdates, L, top, CW, gpuY - 12 - top, 4);
     // Cleanup, Startup
     footer(kCleanup, {{IDC_CLRUN, 140}, {IDC_CLSTORAGE, 210}, {IDC_CLMEASURE, 140}});
@@ -438,15 +453,17 @@ void Layout() {
     card(kStartup, IDC_LIST0 + kStartup, L, top, CW, end - top - ph(kStartup), 4);
     // Health
     footer(kHealth, {});
-    U.cards.push_back({kHealth, RECT{Px(L), Px(top), Px(R), Px(top + 144)}});
-    put(IDC_HEINFO, L + 16, top + 12, CW - 32, 120);
+    const int infoH = std::max(120, TextHeight(IDC_HEINFO, Px(CW - 32)));
+    const int actY = top + infoH + 36;  // the buttons under the card
+    U.cards.push_back({kHealth, RECT{Px(L), Px(top), Px(R), Px(top + infoH + 24)}});
+    put(IDC_HEINFO, L + 16, top + 12, CW - 32, infoH);
     int x = L;
     for (const auto& [id, w] : {std::pair{IDC_HERESTART, 112}, {IDC_HEREPAIR, 152}, {IDC_HEOPT, 124}, {IDC_HERESTORE, 160},
                                 {IDC_HESCAN, 136}}) {
-        put(id, x, top + 156, w, kCtlH);
+        put(id, x, actY, w, kCtlH);
         x += w + 8;
     }
-    const int logY = top + 156 + kCtlH + 12;
+    const int logY = actY + kCtlH + 12;
     card(kHealth, IDC_HELOG, L, logY, CW, end - logY - ph(kHealth), 6);
     if (d) EndDeferWindowPos(d);
     SendMessageW(U.nav, LB_SETITEMHEIGHT, 0, Px(kNavItem));
@@ -637,6 +654,7 @@ void FillUpdates() {
         g += L"\nNewer graphics drivers come from the maker's app, not from this list.";
     SetText(IDC_UPGPU, g);
     if (!U.up.gpus.empty() && !U.up.gpus[0].openLabel.empty()) SetText(IDC_UPGPUBTN, U.up.gpus[0].openLabel);
+    Layout();  // the note takes as many lines as it needs
     Summarize(kUpdates);
 }
 
@@ -699,6 +717,7 @@ void FillHealth() {
     t += L"\n\nRepair runs DISM and then sfc (15 to 30 minutes). Optimize trims SSDs and defragments hard disks; "
          L"Windows also does this weekly by itself.";
     SetText(IDC_HEINFO, t);
+    Layout();  // the card grows with its text
 }
 
 // ---- last results (maintenance.ini) -------------------------------------------------------
