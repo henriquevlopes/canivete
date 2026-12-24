@@ -3,6 +3,7 @@
 #include "app.h"
 #include "fluent.h"
 #include "theme.h"
+#include "../res/resource.h"
 
 #include <commctrl.h>
 #include <shellscalingapi.h>
@@ -99,7 +100,7 @@ void UpdateDlg_Show() {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         wc.lpszClassName = kClass;
-        LoadIconMetric(g_hinst, MAKEINTRESOURCEW(1), LIM_SMALL, &wc.hIconSm);
+        LoadIconMetric(g_hinst, MAKEINTRESOURCEW(IDI_APP), LIM_SMALL, &wc.hIconSm);
         registered = RegisterClassExW(&wc) != 0;
     }
     const UpdateInfo& u = Update_Info();

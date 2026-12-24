@@ -16,6 +16,7 @@
 #include "app.h"
 #include "fluent.h"
 #include "theme.h"
+#include "../res/resource.h"
 
 #include <bcrypt.h>
 #include <commctrl.h>
@@ -1155,8 +1156,8 @@ void EnsureWindow() {
     wc.hInstance = g_hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"CaniveteRemoveBackground";
-    LoadIconMetric(g_hinst, MAKEINTRESOURCEW(1), LIM_LARGE, &wc.hIcon);
-    LoadIconMetric(g_hinst, MAKEINTRESOURCEW(1), LIM_SMALL, &wc.hIconSm);
+    LoadIconMetric(g_hinst, MAKEINTRESOURCEW(IDI_APP), LIM_LARGE, &wc.hIcon);
+    LoadIconMetric(g_hinst, MAKEINTRESOURCEW(IDI_APP), LIM_SMALL, &wc.hIconSm);
     RegisterClassExW(&wc);
     // A normal window (not a tool window): Windows 11 gives it the Mica title bar like the others.
     g_wnd = CreateWindowExW(kWndExStyle, wc.lpszClassName, L"Remove background", kWndStyle, 0, 0, 100, 100, nullptr,

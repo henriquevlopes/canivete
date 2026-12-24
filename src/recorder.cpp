@@ -9,6 +9,7 @@
 #include "app.h"
 #include "fluent.h"
 #include "theme.h"
+#include "../res/resource.h"
 
 #include <windowsx.h>
 #include <commctrl.h>
@@ -945,21 +946,24 @@ struct BarUi {
     int hot = -1, down = -1;  // index in the list below, -1 none
     bool keys = false;        // "Keys" switch
     bool track = false;
+    bool confirm = false;     // Cancel was clicked: the bar asks before the recording is thrown away
 } g_bar;
-enum BarBtn { kBtnPause, kBtnKeys, kBtnStop, kBtnCancel, kBtnCount };
+enum BarBtn { kBtnPause, kBtnKeys, kBtnStop, kBtnCancel, kBtnDiscard, kBtnKeep, kBtnCount };
 constexpr int kBarW = 456, kBarH = 48, kBarCtlH = 32;
 
 UINT BarDpi() { return static_cast<UINT>(std::lround(R.scale * 96)); }
 RECT BarBtnRect(int i) {
-    static const int x[kBtnCount] = {100, 188, 280, 368}, w[kBtnCount] = {80, 84, 80, 80};
+    // The question's buttons: Keep covers where Stop and Cancel were, so a second click there is harmless.
+    static const int x[kBtnCount] = {100, 188, 280, 368, 188, 280}, w[kBtnCount] = {80, 84, 80, 80, 84, 168};
     const int top = Px((kBarH - kBarCtlH) / 2.0);
     return {Px(x[i]), top, Px(x[i] + w[i]), top + Px(kBarCtlH)};
 }
+bool BarShown(int i) { return (i == kBtnDiscard || i == kBtnKeep) == g_bar.confirm; }
 int BarHit(int x, int y) {
     const POINT p{x, y};
     for (int i = 0; i < kBtnCount; ++i) {
         const RECT r = BarBtnRect(i);
-        if (PtInRect(&r, p)) return i;
+        if (BarShown(i) && PtInRect(&r, p)) return i;
     }
     return -1;
 }
@@ -991,7 +995,9 @@ void PaintBarContent(HWND h, HDC dc) {
         Fluent_RoundRect(dc, {Px(14), cy - d / 2, Px(14) + d, cy + d / 2}, d / 2.0f, live ? kRed : p.textDis);
     }
     wchar_t s[32] = L"…";
-    if (paused) {
+    if (g_bar.confirm) {
+        wcscpy_s(s, L"Throw it away?");
+    } else if (paused) {
         wcscpy_s(s, L"Paused");
     } else if (live) {
         const unsigned secs = R.rec->activeMs / 1000;
@@ -999,12 +1005,13 @@ void PaintBarContent(HWND h, HDC dc) {
     }
     HGDIOBJ oldF = SelectObject(dc, R.barFont);
     SetTextColor(dc, p.text);
-    RECT tr{Px(32), 0, Px(98), rc.bottom};
+    RECT tr{Px(32), 0, Px(g_bar.confirm ? 184 : 98), rc.bottom};
     DrawTextW(dc, s, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
     SelectObject(dc, oldF);
 
     const bool pauseReq = R.rec && R.rec->pauseReq;
     for (int i = 0; i < kBtnCount; ++i) {
+        if (!BarShown(i)) continue;
         const RECT r = BarBtnRect(i);
         const bool hot = g_bar.hot == i, down = g_bar.down == i && hot;
         if (i == kBtnKeys) {  // a switch with its label; the whole area reacts to the mouse
@@ -1018,9 +1025,13 @@ void PaintBarContent(HWND h, HDC dc) {
             DrawTextW(dc, L"Keys", -1, &lr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
             continue;
         }
-        const wchar_t* text = i == kBtnPause ? (pauseReq ? L"Resume" : L"Pause") : i == kBtnStop ? L"Stop" : L"Cancel";
-        Fluent_DrawButton(dc, r, dpi, text, i == kBtnStop ? R.barFont : R.barBody, i == kBtnStop, hot, down, true, false,
-                          DT_NOPREFIX);
+        const wchar_t* text = i == kBtnPause     ? (pauseReq ? L"Resume" : L"Pause")
+                              : i == kBtnStop    ? L"Stop"
+                              : i == kBtnCancel  ? L"Cancel"
+                              : i == kBtnDiscard ? L"Discard"
+                                                 : L"Keep recording";
+        const bool main = i == kBtnStop || i == kBtnKeep;
+        Fluent_DrawButton(dc, r, dpi, text, main ? R.barFont : R.barBody, main, hot, down, true, false, DT_NOPREFIX);
     }
 }
 
@@ -1043,9 +1054,13 @@ void BarAction(int i) {
     else if (i == kBtnKeys) {
         g_bar.keys = !g_bar.keys;
         Overlay_SetOn(g_bar.keys);
-    } else if (i == kBtnCancel && R.rec) {
-        R.rec->cancelled = true;
+    } else if ((i == kBtnCancel && R.rec && !R.rec->started) || (i == kBtnDiscard && R.rec)) {
+        R.rec->cancelled = true;  // (Cancel before the first frame: nothing to lose, so no question)
         R.rec->stop = true;
+    } else if (i == kBtnCancel || i == kBtnKeep) {
+        g_bar.confirm = i == kBtnCancel;
+        g_bar.hot = -1;
+        if (R.bar) InvalidateRect(R.bar, nullptr, FALSE);
     }
 }
 
@@ -1465,7 +1480,8 @@ void RegisterClasses() {
     wc.lpfnWndProc = SaveProc;
     wc.lpszClassName = kSaveClass;
     wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
-    wc.hIcon = LoadIconW(g_hinst, MAKEINTRESOURCEW(1));
+    LoadIconMetric(g_hinst, MAKEINTRESOURCEW(IDI_APP), LIM_LARGE, &wc.hIcon);
+    LoadIconMetric(g_hinst, MAKEINTRESOURCEW(IDI_APP), LIM_SMALL, &wc.hIconSm);
     RegisterClassExW(&wc);
 }
 

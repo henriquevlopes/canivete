@@ -1794,6 +1794,14 @@ bool RebootPending() {
            SUCCEEDED(si->get_RebootRequired(&r)) && r == VARIANT_TRUE;
 }
 
+// Whether a drive letter is a disk of its own: not a folder with a letter (subst) nor a cloud drive
+// (Google Drive), which shows up as a fixed disk with the free space of the disk its cache is on.
+bool OwnDisk(const wchar_t* root) {
+    wchar_t target[MAX_PATH] = {};
+    if (!QueryDosDeviceW(std::wstring(root, 2).c_str(), target, MAX_PATH)) return true;
+    return wcsncmp(target, L"\\??\\", 4) != 0 && _wcsnicmp(target, L"\\Device\\Volume{", 15) != 0;
+}
+
 Health ReadHealth() {
     Health h;
     h.uptimeMs = GetTickCount64();
@@ -1802,7 +1810,7 @@ Health ReadHealth() {
     wchar_t drives[256];
     const DWORD n = GetLogicalDriveStringsW(255, drives);
     for (const wchar_t* d = drives; n && n < 255 && *d; d += wcslen(d) + 1) {
-        if (GetDriveTypeW(d) != DRIVE_FIXED) continue;
+        if (GetDriveTypeW(d) != DRIVE_FIXED || !OwnDisk(d)) continue;
         ULARGE_INTEGER freeU{}, total{}, freeAll{};
         if (!GetDiskFreeSpaceExW(d, &freeU, &total, &freeAll)) continue;
         h.drives.push_back({std::wstring(d, 2), freeU.QuadPart, total.QuadPart});
