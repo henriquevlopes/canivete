@@ -601,10 +601,17 @@ void PaintLevels(Win& w, HDC b) {
     SelectObject(b, oldPen);
     DeleteObject(edge);
     wchar_t t[160];
-    swprintf_s(t, L"Levels   black %.2f   mid %.2f   white %.2f      double-click resets", w.p.black, w.p.gamma, w.p.white);
+    swprintf_s(t, L"Black %.2f   Mid %.2f   White %.2f", w.p.black, w.p.gamma, w.p.white);
     RECT tr{L.left, L.bottom + w.Px(2), L.right, L.bottom + w.Px(22)};
     SetTextColor(b, Pal().status);
     DrawTextW(b, t, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    // How to reset them, on the right: whole or not at all.
+    const wchar_t* hint = L"Double-click to reset";
+    SIZE vs{}, hs{};
+    GetTextExtentPoint32W(b, t, static_cast<int>(wcslen(t)), &vs);
+    GetTextExtentPoint32W(b, hint, static_cast<int>(wcslen(hint)), &hs);
+    if (vs.cx + w.Px(12) + hs.cx <= tr.right - tr.left)
+        DrawTextW(b, hint, -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
 bool InLevels(const Win& w, POINT p) {

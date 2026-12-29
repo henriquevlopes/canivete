@@ -477,6 +477,7 @@ void Fluent_DrawFocus(HDC dc, const RECT& r, UINT dpi, int radius) {
 }
 
 void Fluent_ComboHeight(HWND combo, int height) {
+    SetPropW(combo, kComboHeightProp, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(height)));
     RECT r;
     GetWindowRect(combo, &r);
     const int item = static_cast<int>(SendMessageW(combo, CB_GETITEMHEIGHT, static_cast<WPARAM>(-1), 0));
