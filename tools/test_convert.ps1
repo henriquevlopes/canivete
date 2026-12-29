@@ -79,10 +79,13 @@ $no = Join-Path $vids "Undecodable.mp4"
 & ffmpeg @ff -f lavfi -i "testsrc2=s=640x360:r=30:d=1" -c:v libx264 -pix_fmt yuv444p -profile:v high444 $no
 $bad = Join-Path $vids "Broken.mp4"
 [IO.File]::WriteAllBytes($bad, [byte[]](1..64))
+# Over a minute: the timeline jumps from keyframe to keyframe instead of reading it all.
+$long = Join-Path $vids "Long.mp4"
+& ffmpeg @ff -f lavfi -i "testsrc2=s=1280x720:r=30:d=150" -f lavfi -i "sine=440:d=150" -c:v libx264 -preset ultrafast -g 60 -b:v 4M -minrate 4M -bufsize 4M -pix_fmt yuv420p -c:a aac $long
 $k = 0
-foreach ($f in $big, $phone, $odd, $bad, $no) { (Get-Item $f).LastWriteTime = (Get-Date).AddMinutes(-(++$k)) }  # tiles 0..4
+foreach ($f in $big, $phone, $odd, $bad, $no, $long) { (Get-Item $f).LastWriteTime = (Get-Date).AddMinutes(-(++$k)) }  # tiles 0..5
 $hash = @{}
-foreach ($f in $big, $phone, $odd, $bad, $no) { $hash[$f] = (Get-FileHash $f).Hash }
+foreach ($f in $big, $phone, $odd, $bad, $no, $long) { $hash[$f] = (Get-FileHash $f).Hash }
 
 $ini = Join-Path $dir "settings.ini"
 @"
@@ -199,17 +202,28 @@ try {
     Check (Press $save 120) "Cancel closes the window without asking"
     Check (@(Get-ChildItem $vids).Count -eq $before) "Cancel saves nothing"
 
-    # ---- 5. A broken file, and closing the app while converting -----------------------------------
+    # ---- 5. A broken file and one that can't be decoded -----------------------------------
     [void](ConvertTile 3)
     Check (Until { LastLog "Broken.mp4 can't be used" } 5) "a broken file is refused with a notice"
     [void](ConvertTile 4)
     Check (Until { LastLog "Undecodable.mp4 can't be used" } 5) "a file Windows can't decode is refused with a notice"
+    # ---- 6. A video over a minute, and closing the app while converting ---------------------------
+    [void](ConvertTile 5)
+    $save = SaveWnd
+    $line = Until { $l = LastLog "Timeline:"; if ($l -and (LastLog "Long.mp4|Timeline:") -eq $l) { $l } } 30
+    Check ($line -match "Timeline: (\d+) pictures to (\d+) ms" -and [int]$Matches[1] -ge 60 -and [int]$Matches[2] -gt 140000) "long video: timeline filled to the end ($line)"
+    [W]::Capture($save, (Join-Path $Out "convert_long_$Theme.png"))
+    Check (Until { [W]::IsWindowEnabled([W]::GetDlgItem($save, 113)) } 90) "long video: Discord copy is made"
+    Check (Press $save 113) "long video saved"
+    $m = Probe (Join-Path $vids "Long (Discord).mp4")
+    Check ($m.bytes -lt 20e6 -and [math]::Abs($m.sec - 150) -lt 0.3 -and $m.sound) "long video under 20 MB, whole length, with sound ($($m.bytes) bytes, $($m.sec) s)"
+    (Get-Item -LiteralPath (Join-Path $vids "Long (Discord).mp4")).LastWriteTime = (Get-Date).AddHours(-9)
     [void](ConvertTile 0)
     $save = SaveWnd
     $main = [W]::FindWindow("CaniveteMain", [NullString]::Value)
     [void][W]::PostMessage($main, 0x111, [IntPtr]107, [IntPtr]::Zero)   # Exit, encoders still running
     Check (Until { -not (Get-Process Canivete -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }) } 20) "exit while converting"
-    foreach ($f in $big, $phone, $odd, $bad, $no) { Check ((Test-Path $f) -and (Get-FileHash $f).Hash -eq $hash[$f]) "original untouched: $(Split-Path $f -Leaf)" }
+    foreach ($f in $big, $phone, $odd, $bad, $no, $long) { Check ((Test-Path $f) -and (Get-FileHash $f).Hash -eq $hash[$f]) "original untouched: $(Split-Path $f -Leaf)" }
     $left = @(Get-ChildItem (Join-Path $dir "gif-temp") -Filter "vid-*" -ErrorAction SilentlyContinue)
     Check ($left.Count -eq 0) "no temp files left"
 } finally {

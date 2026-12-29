@@ -913,10 +913,16 @@ void OpenSaveWindow() {
     if (rec.existing) {
         R.cancelThumbs = false;
         R.thumbs = std::thread([file = rec.file, notify = R.save] {
-            Mp4_Thumbs(file, R.cancelThumbs, [notify](TrimThumb&& t) {
+            const ULONGLONG t0 = GetTickCount64();
+            int n = 0;
+            uint32_t last = 0;
+            Mp4_Thumbs(file, R.cancelThumbs, [notify, &n, &last](TrimThumb&& t) {
+                ++n;
+                last = t.ms;
                 auto p = std::make_unique<TrimThumb>(std::move(t));
                 if (PostMessageW(notify, WM_THUMB, 0, reinterpret_cast<LPARAM>(p.get()))) p.release();
             });
+            if (!R.cancelThumbs) Log(L"Timeline: %d pictures to %u ms in %llu ms", n, last, GetTickCount64() - t0);
         });
     }
 }
