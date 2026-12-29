@@ -24,7 +24,8 @@ Updates: a green dot appears on the tray icon when a new version is ready. Right
 - **Screenshots**: region, window, monitor or all screens. A preview appears in the corner; drag it
   straight into a chat.
 - **Editor**: arrows, shapes, text, numbered steps, blur, transparent background.
-- **Screen recording**: GIF and MP4, with sound and a keys-and-clicks overlay.
+- **Screen recording**: GIF and MP4, with sound and a keys-and-clicks overlay. A saved video can be converted later
+  (e.g. for Discord) from Recent captures or the tray menu.
 - **Extract text** (OCR): select an area, the text is copied.
 - **Color picker** with a magnifier.
 - **Image tools**: resize, combine side by side or stacked, remove background (offline), bulk rename.

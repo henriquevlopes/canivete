@@ -78,6 +78,7 @@ Test files go to `test_out\` (ignored by git). Never start a test script directl
 | `test_window_capture.ps1` | Window capture | |
 | `test_gif_setup.ps1` | GIF area setup bar | |
 | `test_record.ps1` | GIF/video pause, trim, keys overlay | ffmpeg/ffprobe on PATH, Python with numpy and Pillow |
+| `test_convert.ps1` | Converting a saved video, original untouched | ffmpeg/ffprobe on PATH |
 | `test_upload.ps1` | Google Drive and S3 uploads, against `upload_mock.py` | Python |
 | `test_maint_progress.ps1` | Maintenance window with simulated jobs | |
 | `test_clean_walk.ps1` | Cleanup never follows links out of a folder | |

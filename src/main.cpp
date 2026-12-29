@@ -17,7 +17,7 @@ HWND g_mainWnd = nullptr;
 
 namespace {
 
-enum : UINT { ID_REGION = 100, ID_WINDOW, ID_FULL, ID_COLOR, ID_GIF, ID_OPEN_FOLDER, ID_SETTINGS, ID_EXIT, ID_RESIZE, ID_RENAME, ID_VIDEO, ID_MAINT, ID_UPDATE, ID_TEXT };
+enum : UINT { ID_REGION = 100, ID_WINDOW, ID_FULL, ID_COLOR, ID_GIF, ID_OPEN_FOLDER, ID_SETTINGS, ID_EXIT, ID_RESIZE, ID_RENAME, ID_VIDEO, ID_MAINT, ID_UPDATE, ID_TEXT, ID_CONVERT };
 constexpr UINT ID_RECENT0 = 200;  // .. 209: recent colors in the tray menu
 constexpr UINT kCmdAlreadyRunning = 99;
 constexpr UINT kCmdSettings = 98;
@@ -433,7 +433,8 @@ void ShowMenu() {
         ReleaseDC(nullptr, screen);
         AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), L"Recent colors");
     }
-    if (FeatureOn(kFeatImages) || FeatureOn(kFeatRename)) group();
+    if (FeatureOn(kFeatImages) || FeatureOn(kFeatRename) || FeatureOn(kFeatVideo)) group();
+    if (FeatureOn(kFeatVideo)) AppendMenuW(m, MF_STRING, ID_CONVERT, L"Convert video…");
     if (FeatureOn(kFeatImages)) AppendMenuW(m, MF_STRING, ID_RESIZE, L"Resize images…");
     if (FeatureOn(kFeatRename)) AppendMenuW(m, MF_STRING, ID_RENAME, L"Rename files…");
     if (FeatureOn(kFeatMaint)) {
@@ -562,6 +563,9 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         switch (LOWORD(wp)) {
         case ID_RESIZE:
             Resizer_Open({});
+            break;
+        case ID_CONVERT:
+            Recorder_ConvertPick();
             break;
         case ID_RENAME:
             Renamer_Open({});

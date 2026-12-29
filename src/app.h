@@ -318,6 +318,7 @@ bool LoadImageFile(const std::wstring& path, Image& out);
 // Saves over `path` (format from its extension), or to a new file name when `path` is empty.
 // Returns the path written, "" on failure.
 std::wstring Output_SaveImage(const Image& img, const CaptureResult& meta, const std::wstring& path);
+std::wstring Output_FreePath(const std::wstring& base, const wchar_t* ext);  // base + ext, or "base (2)" ... when taken
 std::wstring Output_NewPath(const CaptureResult& meta, const wchar_t* ext);  // free name in the screenshots folder
 void Output_EditDone(std::shared_ptr<CaptureResult> r, const std::wstring& path);  // copy, save, preview
 
@@ -385,7 +386,7 @@ public:
     // quality: the encoder's 1-100 quality (or a bitrate scaled to it); audioKbps: AAC bitrate.
     // kbps > 0: that video bitrate instead of a quality (to stay under a file size).
     bool Open(const std::wstring& path, int width, int height, int fps, bool audio, std::wstring& info,
-              int quality = 70, int audioKbps = 192, int kbps = 0);
+              int quality = 70, int audioKbps = 192, int kbps = 0, int rotation = 0);
     bool Frame(LONGLONG time100ns, const uint32_t* px);
     bool Audio(LONGLONG time100ns, const int16_t* frames, UINT32 count);  // 48 kHz stereo 16-bit
     bool HasAudio() const;
@@ -416,6 +417,16 @@ void Mp4_ShrinkSize(int w, int h, int percent, bool busy, int& outW, int& outH);
 // The picture size that looks clean at kbps (never below 640 on the long side), even.
 void Mp4_FitSize(int w, int h, int fps, int kbps, int& outW, int& outH);
 void Mp4_Downscale(const uint32_t* src, int sw, int sh, uint32_t* dst, int dw, int dh);  // BGRX, averaged
+// What a video file on disk is (the picture as shown, even sizes).
+struct VideoInfo {
+    int w = 0, h = 0, fps = 30;
+    uint32_t durationMs = 0;
+    bool sound = false;
+};
+bool Mp4_Probe(const std::wstring& path, VideoInfo& info, std::wstring& err);
+// Up to 100 timeline pictures of a video file, handed over one by one as they are read. Runs on any thread.
+struct TrimThumb;
+void Mp4_Thumbs(const std::wstring& path, const std::atomic<bool>& cancel, const std::function<void(TrimThumb&&)>& add);
 // Re-encodes a recorded MP4 smaller (size and/or quality), sound included. Runs on any thread.
 // from100 / to100: keep only the frames from..to (100 ns units, trim), sound cut to match.
 bool Mp4_Shrink(const std::wstring& src, const VideoPreset& p, const std::wstring& outPath,
@@ -457,6 +468,8 @@ void Recorder_Prepare(const RECT& r, bool video);  // picked area: adjust it (dr
 bool Recorder_Active();              // recording, setting up, or its save window is open
 void Recorder_Stop();                // stop recording (or bring the save window forward)
 void Recorder_Shutdown();            // app is closing: stop and throw away anything in progress
+void Recorder_Convert(const std::wstring& path);  // the save window on an existing video, which stays as it is
+void Recorder_ConvertPick();                      // the same, asking for the file first
 HWND Recorder_Window();              // the save window, for IsDialogMessage
 void Recorder_Test(const RECT& r, int ms, bool video);  // test mode: record r for ms, then save
 int Recorder_BenchVideo(const RECT& r, int ms, const std::wstring& outPath);  // headless MP4 test
