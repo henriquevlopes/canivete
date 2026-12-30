@@ -49,7 +49,7 @@ enum {
     IDC_DISCARD = 120,
     IDC_INFO = 121,
     IDC_UPLOADTOO = 122,
-    IDC_TRIM = 123,
+    IDC_TRIM = 123, IDC_HINT = 124,
 };
 constexpr UINT_PTR kTimerTick = 1, kTimerTestStop = 2;
 constexpr int kPauseHotkey = 1;  // the bar's own hotkey id (pause / resume), only while recording
@@ -125,9 +125,13 @@ struct State {
     HWND bar = nullptr, save = nullptr;
     HWND borders[4]{};
     HFONT barFont = nullptr, barBody = nullptr, saveFont = nullptr, bigFont = nullptr;
-    std::atomic<bool> cancelEncode{false};
+    std::atomic<bool> cancelEncode[kChoices]{};
+    std::atomic<int> percent[kChoices]{};  // how far each one is
+    int chosen = -1;      // picked before it was ready: saved as soon as it is
+    bool asking = false;  // the "Throw this recording away?" question is up
     std::thread encoders[kChoices];
     Encoded enc[kChoices];
+    std::wstring note[kChoices];  // the text on each button now
     int def = 1;  // preset Enter takes
     double scale = 1;
     HWND trim = nullptr;               // the save window's timeline
@@ -513,12 +517,18 @@ VideoPreset VideoChoice(int i) {
     return p;
 }
 
+std::wstring Percent(int i) {
+    const int p = R.percent[i];
+    return p > 0 ? L" " + std::to_wstring(p) + L"%" : L"";
+}
+
 std::wstring Note(int i) {
     if (i == kDiscord || i == kWebp) {
         std::wstring s = i == kWebp ? L"15 frames a second, all colors, plays in browsers"
                                     : L"a video under 20 MB, plays right in the chat";
         const Encoded& e = R.enc[i];
-        if (!e.done) s += L"   ·   making it…";
+        if (R.chosen >= 0 && R.chosen != i) return s;
+        if (!e.done) s += L"   ·   making it…" + Percent(i);
         else if (!e.ok) s += i == kDiscord && e.size > kDiscordBytes ? L"   ·   too long, cut it below" : L"   ·   failed";
         else s += L"   ·   " + SizeText(e.size);
         return s;
@@ -533,7 +543,8 @@ std::wstring Note(int i) {
     }
     const Encoded& e = R.enc[i];
     if (Converting() && !kVideoPresets[i].quality && !Trimmed()) return s + L"   ·   this is the file you have";
-    if (!e.done) s += L"   ·   working out the size…";
+    if (R.chosen >= 0 && R.chosen != i) return s;
+    if (!e.done) s += (R.chosen == i ? L"   ·   making it…" : L"   ·   working out the size…") + Percent(i);
     else if (!e.ok) s += L"   ·   failed";
     else s += L"   ·   " + SizeText(e.size);
     return s;
@@ -541,9 +552,18 @@ std::wstring Note(int i) {
 
 void UpdateButton(int i) {
     HWND b = GetDlgItem(R.save, IDC_PRESET0 + i);
-    SendMessageW(b, BCM_SETNOTE, 0, reinterpret_cast<LPARAM>(Note(i).c_str()));
-    EnableWindow(b, R.enc[i].done && R.enc[i].ok);
-    if (i == R.def && R.enc[i].ok && GetFocus() != R.trim) SetFocus(b);
+    const std::wstring note = Note(i);
+    if (note != R.note[i]) {
+        R.note[i] = note;
+        SendMessageW(b, BCM_SETNOTE, 0, reinterpret_cast<LPARAM>(note.c_str()));
+    }
+    // Ready to press from the start: one that is still being made is saved when it is done.
+    EnableWindow(b, R.chosen < 0 && (!R.enc[i].done || R.enc[i].ok));
+}
+
+void UpdateHint() {
+    SetDlgItemTextW(R.save, IDC_HINT, R.chosen >= 0 ? L"Saved as soon as it is ready."
+                                      : Converting() ? L"The original stays as it is." : L"Saved and copied.");
 }
 
 void UpdateInfo() {
@@ -562,7 +582,7 @@ void UpdateInfo() {
 }
 
 void StopEncoders() {
-    R.cancelEncode = true;
+    for (std::atomic<bool>& c : R.cancelEncode) c = true;
     for (std::thread& t : R.encoders)
         if (t.joinable()) t.join();
     for (Encoded& e : R.enc)
@@ -570,25 +590,28 @@ void StopEncoders() {
 }
 
 // Makes the three choices for the part of the recording that is kept, all at once, so each
-// button can show its real size. Called again whenever the timeline changes.
-void StartEncoders() {
+// button can show its real size. Called again whenever the timeline changes. except: one that is not made again.
+void StartEncoders(int except = -1) {
     StopEncoders();
-    R.cancelEncode = false;
+    R.chosen = -1;
+    for (std::atomic<bool>& c : R.cancelEncode) c = false;
     const Recording& rec = *R.rec;
     const std::wstring file = rec.file, stem = rec.stem;
     HWND notify = R.save;
     const bool trimmed = Trimmed();
     const uint32_t from = R.trimFrom, to = R.trimTo >= rec.durationMs ? UINT32_MAX : R.trimTo;
     for (int i = 0; i < kChoices; ++i) {
-        R.enc[i] = {};
+        if (i != except) R.enc[i] = {};
+        R.percent[i] = 0;
         UpdateButton(i);
     }
+    UpdateHint();
     if (trimmed) Log(L"Trim: %u to %u ms of %u", R.trimFrom, R.trimTo, rec.durationMs);
     const LONGLONG from100 = static_cast<LONGLONG>(from) * 10000;
     const LONGLONG to100 = to == UINT32_MAX ? LLONG_MAX : static_cast<LONGLONG>(to) * 10000;
     // For Discord: a video at the bitrate that fills the size limit; made again a little lower if it ends up over.
     R.enc[kDiscord].path = stem + L"-discord.mp4";
-    R.encoders[kDiscord] = std::thread([file, notify, from, to, from100, to100, video = rec.video,
+    if (except != kDiscord) R.encoders[kDiscord] = std::thread([file, notify, from, to, from100, to100, video = rec.video,
                                         lenMs = R.trimTo - R.trimFrom,
                                         srcKbps = rec.existing ? static_cast<int>(FileSize(file) * 8 / rec.durationMs) : 0] {
         Encoded& e = R.enc[kDiscord];
@@ -598,12 +621,12 @@ void StartEncoders() {
         const double secs = std::max(1.0, lenMs / 1000.0);
         int kbps = std::clamp(static_cast<int>(kDiscordBytes * 8 * 0.93 / secs / 1000) - audioKbps, 150, 8000);
         if (srcKbps) kbps = std::min(kbps, std::max(300, srcKbps * 3 / 2));  // more only makes a small file bigger
-        for (int attempt = 0; attempt < 3 && !R.cancelEncode; ++attempt) {
+        for (int attempt = 0; attempt < 3 && !R.cancelEncode[kDiscord]; ++attempt) {
             if (video) {
                 VideoPreset dp{L"discord", L"", L"", 100, 70, 96, kbps};
-                e.ok = Mp4_Shrink(file, dp, e.path, R.cancelEncode, err, from100, to100);
+                e.ok = Mp4_Shrink(file, dp, e.path, R.cancelEncode[kDiscord], err, from100, to100, &R.percent[kDiscord]);
             } else {
-                e.ok = Gif_ToMp4(file, e.path, kbps, R.cancelEncode, err, from, to);
+                e.ok = Gif_ToMp4(file, e.path, kbps, R.cancelEncode[kDiscord], err, from, to);
             }
             e.size = e.ok ? FileSize(e.path) : 0;
             if (!e.ok || e.size <= kDiscordBytes) break;
@@ -612,7 +635,7 @@ void StartEncoders() {
             err = L"still over the limit";
         }
         e.ms = GetTickCount64() - t0;
-        if (!R.cancelEncode)
+        if (!R.cancelEncode[kDiscord])
             Log(L"Discord: %s in %llu ms (%d kbps)%s%s", SizeText(e.size).c_str(), e.ms, kbps, e.ok ? L"" : L", failed: ",
                 err.c_str());
         e.done = true;
@@ -620,6 +643,7 @@ void StartEncoders() {
     });
     if (rec.video) {
         for (int i = 0; i < kVideoPresetCount; ++i) {
+            if (i == except) continue;
             const VideoPreset vp = VideoChoice(i);
             if (!vp.quality) {  // the recording as it is (nothing to convert when it is already a file)
                 if (!rec.existing) R.enc[i].path = file;
@@ -634,10 +658,10 @@ void StartEncoders() {
                 Encoded& e = R.enc[i];
                 const ULONGLONG t0 = GetTickCount64();
                 std::wstring err;
-                e.ok = Mp4_Shrink(file, vp, e.path, R.cancelEncode, err, from100, to100);
+                e.ok = Mp4_Shrink(file, vp, e.path, R.cancelEncode[i], err, from100, to100, &R.percent[i]);
                 e.ms = GetTickCount64() - t0;
                 e.size = e.ok ? FileSize(e.path) : 0;
-                if (!R.cancelEncode)
+                if (!R.cancelEncode[i])
                     Log(L"Video %s: %s in %llu ms%s%s", kVideoPresets[i].key, SizeText(e.size).c_str(), e.ms,
                         e.ok ? L"" : L", failed: ", err.c_str());
                 e.done = true;
@@ -647,30 +671,31 @@ void StartEncoders() {
         return;
     }
     R.enc[kWebp].path = stem + L"-webp.webp";
-    R.encoders[kWebp] = std::thread([file, notify, from, to] {
+    if (except != kWebp) R.encoders[kWebp] = std::thread([file, notify, from, to] {
         Encoded& e = R.enc[kWebp];
         const ULONGLONG t0 = GetTickCount64();
         std::wstring err;
-        e.ok = Gif_ToWebp(file, e.path, R.cancelEncode, err, from, to, kWebpQuality, kWebpFps);
+        e.ok = Gif_ToWebp(file, e.path, R.cancelEncode[kWebp], err, from, to, kWebpQuality, kWebpFps);
         e.ms = GetTickCount64() - t0;
         e.size = e.ok ? FileSize(e.path) : 0;
-        if (!R.cancelEncode)
+        if (!R.cancelEncode[kWebp])
             Log(L"WebP: %s in %llu ms%s%s", SizeText(e.size).c_str(), e.ms, e.ok ? L"" : L", failed: ", err.c_str());
         e.done = true;
         PostMessageW(notify, WM_GIF_ENCODED, kWebp, 0);
     });
     for (int i = 0; i < kGifPresetCount; ++i) {
+        if (i == except) continue;
         R.enc[i].path = stem + L"-" + kGifPresets[i].key + L".gif";
         R.encoders[i] = std::thread([i, file, notify, from, to] {
             Encoded& e = R.enc[i];
             const ULONGLONG t0 = GetTickCount64();
             std::wstring err;
-            e.ok = Gif_Encode(file, kGifPresets[i], e.path, R.cancelEncode, err, from, to);
+            e.ok = Gif_Encode(file, kGifPresets[i], e.path, R.cancelEncode[i], err, from, to);
             e.ms = GetTickCount64() - t0;
             WIN32_FILE_ATTRIBUTE_DATA fa;
             if (e.ok && GetFileAttributesExW(e.path.c_str(), GetFileExInfoStandard, &fa))
                 e.size = (static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
-            if (!R.cancelEncode)
+            if (!R.cancelEncode[i])
                 Log(L"GIF %s: %s in %llu ms%s%s", kGifPresets[i].key, SizeText(e.size).c_str(), e.ms,
                     e.ok ? L"" : L", failed: ", err.c_str());
             e.done = true;
@@ -688,10 +713,21 @@ std::wstring ConvertedPath(int i) {
 
 void SaveChoice(int i) {
     Encoded& e = R.enc[i];
-    if (!e.done || !e.ok || !R.rec) return;
+    if (!R.rec || (R.chosen >= 0 && R.chosen != i) || (e.done && !e.ok)) return;
+    if (!e.done) {  // still being made: the others stop, so this one gets the whole computer, and it is saved when done
+        if (R.chosen == i) return;
+        R.chosen = i;
+        for (int k = 0; k < kChoices; ++k)
+            if (k != i) R.cancelEncode[k] = true;
+        SetFocus(R.trim);  // the buttons go off; not on Cancel, where a second Enter would press it
+        for (int k = 0; k < Shown(); ++k) UpdateButton(k);
+        UpdateHint();
+        Log(L"Picked before it was ready: %s (%d%%)", PresetKey(i), R.percent[i].load());
+        return;
+    }
     const bool video = R.rec->video || i == kDiscord;
     // Stop the other encoders first: a video's "as recorded" choice is the file they are reading.
-    R.cancelEncode = true;
+    for (std::atomic<bool>& c : R.cancelEncode) c = true;
     for (std::thread& t : R.encoders)
         if (t.joinable()) t.join();
     const bool webp = i == kWebp;
@@ -704,7 +740,10 @@ void SaveChoice(int i) {
         else MessageBoxW(R.save, msg.c_str(), L"Canivete", MB_ICONWARNING);
         // The ones not finished yet were stopped: show which are still there to pick.
         for (int k = 0; k < kChoices; ++k)
-            if (!R.enc[k].done || !FileSize(R.enc[k].path)) R.enc[k].ok = false, R.enc[k].done = true, UpdateButton(k);
+            if (!R.enc[k].done || !FileSize(R.enc[k].path)) R.enc[k].ok = false, R.enc[k].done = true;
+        R.chosen = -1;
+        for (int k = 0; k < Shown(); ++k) UpdateButton(k);
+        UpdateHint();
         return;
     }
     e.path.clear();  // moved: nothing left to clean up
@@ -732,16 +771,29 @@ void SaveChoice(int i) {
     DestroyWindow(R.save);
 }
 
+// The choice picked before it was ready is done: save it, or let the user pick another when it failed.
+void ChosenDone() {
+    const int i = R.chosen;
+    if (i < 0 || !R.enc[i].done || R.asking) return;
+    if (R.enc[i].ok) SaveChoice(i);
+    else StartEncoders(i);
+}
+
 void Discard() {
     if (Converting()) {  // nothing is lost: the original stays where it is
         Log(L"Video conversion cancelled");
         DestroyWindow(R.save);
         return;
     }
-    if (!TestMode() &&
-        MessageBoxW(R.save, L"Throw this recording away?", L"Canivete", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) !=
-            IDYES)
-        return;
+    if (!TestMode()) {
+        R.asking = true;
+        const int a = MessageBoxW(R.save, L"Throw this recording away?", L"Canivete", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        R.asking = false;
+        if (a != IDYES) {
+            ChosenDone();  // it may have become ready meanwhile
+            return;
+        }
+    }
     Log(SavingVideo() ? L"Video recording discarded" : L"GIF recording discarded");
     DestroyWindow(R.save);
 }
@@ -750,6 +802,11 @@ LRESULT CALLBACK SaveProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_GIF_ENCODED:
         if (wp < kChoices) UpdateButton(static_cast<int>(wp));
+        if (static_cast<int>(wp) == R.chosen) ChosenDone();
+        return 0;
+    case WM_TIMER:  // how far each one is
+        for (int i = 0; i < Shown(); ++i)
+            if (!R.enc[i].done) UpdateButton(i);
         return 0;
     case WM_THUMB: {
         std::unique_ptr<TrimThumb> t(reinterpret_cast<TrimThumb*>(lp));
@@ -901,15 +958,17 @@ void OpenSaveWindow() {
     SendMessageW(d, WM_SETFONT, reinterpret_cast<WPARAM>(R.saveFont), FALSE);
     HWND hint = CreateWindowExW(0, WC_STATICW, rec.existing ? L"The original stays as it is." : L"Saved and copied.",
                                 WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_ENDELLIPSIS, pad, H - pad - Px(26),
-                                W - 3 * pad - Px(100), Px(22), R.save, nullptr, g_hinst, nullptr);
+                                W - 3 * pad - Px(100), Px(22), R.save,
+                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HINT)), g_hinst, nullptr);
     SendMessageW(hint, WM_SETFONT, reinterpret_cast<WPARAM>(R.saveFont), FALSE);
     Theme_Window(R.save);
     Fluent_StyleWindow(R.save);
     ShowWindow(R.save, SW_SHOW);
     SetForegroundWindow(R.save);
-    SetFocus(d);
-
+    for (std::wstring& n : R.note) n.clear();
     StartEncoders();
+    SetFocus(GetDlgItem(R.save, IDC_PRESET0 + R.def));
+    SetTimer(R.save, 1, 300, nullptr);
     if (rec.existing) {
         R.cancelThumbs = false;
         R.thumbs = std::thread([file = rec.file, notify = R.save] {
@@ -1830,11 +1889,11 @@ int Recorder_BenchVideo(const RECT& area, int ms, const std::wstring& outPath) {
     return ok ? 0 : 3;
 }
 
-int Recorder_BenchShrink(const std::wstring& in, const std::wstring& out, const VideoPreset& p) {
+int Recorder_BenchShrink(const std::wstring& in, const std::wstring& out, const VideoPreset& p, int fromMs, int toMs) {
     std::atomic<bool> cancel{false};
     std::wstring err;
     const double t0 = NowMs();
-    const bool ok = Mp4_Shrink(in, p, out, cancel, err);
+    const bool ok = Mp4_Shrink(in, p, out, cancel, err, fromMs * 10000LL, toMs ? toMs * 10000LL : LLONG_MAX);
     const double ms = NowMs() - t0;
     Log(L"Video shrink: %d%% size, quality %d, sound %d kbps: %s in %.0f ms%s%s", p.percent, p.quality, p.audioKbps,
         ok ? SizeText(FileSize(out)).c_str() : L"FAILED", ms, ok ? L"" : L": ", err.c_str());

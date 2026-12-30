@@ -7,6 +7,8 @@
 #include "app.h"
 
 #include <codecapi.h>
+#include <d3d11.h>
+#include <d3d10.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -225,6 +227,10 @@ bool Mp4Writer::Open(const std::wstring& path, int w, int h, int fps, bool audio
 }
 
 bool Mp4Writer::Frame(LONGLONG time100ns, const uint32_t* px) {
+    return FrameNv12(time100ns, [&](uint8_t* d) { ToNv12(px, p_->W, p_->H, d); });
+}
+
+bool Mp4Writer::FrameNv12(LONGLONG time100ns, const std::function<void(uint8_t*)>& fill) {
     Impl& p = *p_;
     if (!p.w || time100ns <= p.last) return false;
     const DWORD bytes = static_cast<DWORD>(p.W) * p.H * 3 / 2;
@@ -232,7 +238,7 @@ bool Mp4Writer::Frame(LONGLONG time100ns, const uint32_t* px) {
     if (FAILED(MFCreateMemoryBuffer(bytes, &buf))) return false;
     BYTE* d = nullptr;
     if (FAILED(buf->Lock(&d, nullptr, nullptr))) return false;
-    ToNv12(px, p.W, p.H, d);
+    fill(d);
     buf->Unlock();
     buf->SetCurrentLength(bytes);
     ComPtr<IMFSample> s;
@@ -351,19 +357,65 @@ struct MfScope {
     }
 };
 
+// Shrinks one NV12 plane the same way: step 1 = brightness, step 2 = the two color values side by side.
+void DownscalePlane(const BYTE* src, LONG pitch, int sw, int sh, BYTE* dst, int dw, int dh, int step) {
+    std::vector<int> x0(static_cast<size_t>(dw) + 1);
+    for (int x = 0; x <= dw; ++x) x0[x] = static_cast<int>(static_cast<int64_t>(x) * sw / dw);
+    std::vector<uint32_t> col(static_cast<size_t>(sw) * step);
+    for (int y = 0; y < dh; ++y) {
+        const int ya = static_cast<int>(static_cast<int64_t>(y) * sh / dh);
+        const int yb = std::max(ya + 1, static_cast<int>(static_cast<int64_t>(y + 1) * sh / dh));
+        std::fill(col.begin(), col.end(), 0u);
+        for (int yy = ya; yy < yb; ++yy) {
+            const BYTE* row = src + static_cast<ptrdiff_t>(yy) * pitch;
+            for (int i = 0; i < sw * step; ++i) col[i] += row[i];
+        }
+        BYTE* out = dst + static_cast<size_t>(y) * dw * step;
+        for (int x = 0; x < dw; ++x) {
+            const int xa = x0[x], xb = std::max(xa + 1, x0[x + 1]);
+            const uint32_t n = static_cast<uint32_t>((yb - ya) * (xb - xa));
+            for (int c = 0; c < step; ++c) {
+                uint32_t v = 0;
+                for (int xx = xa; xx < xb; ++xx) v += col[static_cast<size_t>(xx) * step + c];
+                out[x * step + c] = static_cast<BYTE>((v + n / 2) / n);
+            }
+        }
+    }
+}
+
+// A graphics card device for decoding, null when there is none (then the processor decodes).
+ComPtr<IMFDXGIDeviceManager> VideoDevice() {
+    ComPtr<ID3D11Device> dev;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                 D3D11_SDK_VERSION, &dev, nullptr, nullptr)))
+        return nullptr;
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
+    UINT token = 0;
+    ComPtr<IMFDXGIDeviceManager> m;
+    if (FAILED(MFCreateDXGIDeviceManager(&token, &m)) || FAILED(m->ResetDevice(dev.Get(), token))) return nullptr;
+    return m;
+}
+
 // A video file opened for reading, its picture decoded to RGB32 and every other stream still off.
+// nv12: the decoder's own format instead (much faster), when its colors are the ones Mp4Writer writes.
 struct Source {
     ComPtr<IMFSourceReader> r;
     DWORD vIdx = MAXDWORD, aIdx = MAXDWORD;
     int W = 0, H = 0, fps = 30;  // even: the encoders need it
     int rotation = 0;            // how far players turn the picture (phone videos)
     UINT32 fw = 0, fh = 0;       // decoded frame size (may be padded, e.g. 1088 for 1080)
+    bool nv12 = false;
 };
 
-bool OpenSource(const std::wstring& src, Source& s, std::wstring& err) {
+bool OpenSource(const std::wstring& src, Source& s, std::wstring& err, bool nv12 = false, IMFDXGIDeviceManager* gpu = nullptr) {
     ComPtr<IMFAttributes> a;
-    MFCreateAttributes(&a, 1);
-    a->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);  // decoder output turned into RGB32
+    MFCreateAttributes(&a, 3);
+    if (!nv12) a->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);  // decoder output turned into RGB32
+    if (nv12 && gpu) {
+        a->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, gpu);
+        a->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    }
     if (FAILED(MFCreateSourceReaderFromURL(src.c_str(), a.Get(), &s.r))) {
         err = L"can't read the recording";
         return false;
@@ -394,12 +446,40 @@ bool OpenSource(const std::wstring& src, Source& s, std::wstring& err) {
     ComPtr<IMFMediaType> vt, cur;
     MFCreateMediaType(&vt);
     vt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    vt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    vt->SetGUID(MF_MT_SUBTYPE, nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
     if (FAILED(s.r->SetCurrentMediaType(s.vIdx, nullptr, vt.Get())) || FAILED(s.r->GetCurrentMediaType(s.vIdx, &cur))) {
         err = L"can't decode the picture";
         return false;
     }
+    if (nv12 && !MFGetAttributeUINT32(cur.Get(), MF_MT_YUV_MATRIX, 0)) {
+        // The file doesn't say which colors it has: the video itself may, known once a picture is decoded.
+        for (int i = 0; i < 100; ++i) {
+            DWORD flags = 0;
+            ComPtr<IMFSample> pic;
+            if (FAILED(s.r->ReadSample(s.vIdx, 0, nullptr, &flags, nullptr, &pic)) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)))
+                return false;
+            if (pic) break;
+        }
+        PROPVARIANT start;
+        PropVariantInit(&start);
+        start.vt = VT_I8;
+        cur.Reset();
+        if (FAILED(s.r->GetCurrentMediaType(s.vIdx, &cur)) || FAILED(s.r->SetCurrentPosition(GUID_NULL, start))) return false;
+    }
     MFGetAttributeSize(cur.Get(), MF_MT_FRAME_SIZE, &s.fw, &s.fh);
+    if (nv12) {
+        MFVideoArea crop{};  // a picture that doesn't start in the corner: the slow way knows about it
+        const bool cropped = SUCCEEDED(cur->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&crop), sizeof(crop), nullptr)) &&
+                             (crop.OffsetX.value || crop.OffsetY.value);
+        // An HD video that says nothing about its colors has BT.709 ones (Windows takes it the same way).
+        const UINT32 matrix = MFGetAttributeUINT32(cur.Get(), MF_MT_YUV_MATRIX, s.fh >= 720 ? MFVideoTransferMatrix_BT709 : 0);
+        if (cropped || matrix != MFVideoTransferMatrix_BT709 ||
+            MFGetAttributeUINT32(cur.Get(), MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235) != MFNominalRange_16_235 ||
+            MFGetAttributeUINT32(cur.Get(), MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive) == MFVideoInterlace_FieldInterleavedUpperFirst ||
+            MFGetAttributeUINT32(cur.Get(), MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive) == MFVideoInterlace_FieldInterleavedLowerFirst)
+            return false;
+        s.nv12 = true;
+    }
     s.W = std::min<int>(s.W, static_cast<int>(s.fw)) & ~1;
     s.H = std::min<int>(s.H, static_cast<int>(s.fh)) & ~1;
     return true;
@@ -541,7 +621,8 @@ void Mp4_Downscale(const uint32_t* src, int sw, int sh, uint32_t* dst, int dw, i
 // from / to (100 ns) trim the video: frames are kept by their time (to the frame), sound to the
 // sample, and both move up by `from`, so they stay in step.
 bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstring& outPath,
-                const std::atomic<bool>& cancel, std::wstring& err, LONGLONG from, LONGLONG to) {
+                const std::atomic<bool>& cancel, std::wstring& err, LONGLONG from, LONGLONG to,
+                std::atomic<int>* percentDone) {
     from = std::max<LONGLONG>(0, from);
     if (to <= from) to = from + 1;
     MfScope mf;
@@ -551,8 +632,12 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
     }
     bool ok = false;
     {
+        // Fastest first: decoded by the graphics card, by the processor, then through RGB (any other colors).
+        const ComPtr<IMFDXGIDeviceManager> gpu = VideoDevice();
         Source in;
-        if (!OpenSource(src, in, err)) return false;
+        if (!(gpu && OpenSource(src, in, err, true, gpu.Get())) && !(in = {}, OpenSource(src, in, err, true)) &&
+            !(in = {}, OpenSource(src, in, err)))
+            return false;
         IMFSourceReader* const r = in.r.Get();
         const DWORD vIdx = in.vIdx, aIdx = in.aIdx;
         const int W = in.W, H = in.H, fps = in.fps;
@@ -574,9 +659,11 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
         }
 
         bool busy = false;
+        LONGLONG kept = to - from;  // of the part that is kept
         {
             WIN32_FILE_ATTRIBUTE_DATA fa;
             const uint32_t ms = DurationMs(r);
+            kept = std::max<LONGLONG>(1, std::min(to, ms * 10000LL) - from);
             if (ms && GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &fa))
                 busy = Mp4_IsBusy((static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow, ms, W, H);
         }
@@ -592,7 +679,7 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
             return false;
         }
         sound = sound && w.HasAudio();
-        std::vector<uint32_t> frame(static_cast<size_t>(ow) * oh);
+        std::vector<uint32_t> frame(in.nv12 ? 0 : static_cast<size_t>(ow) * oh);
         bool vEnd = false, aEnd = !sound, failed = false;
         uint64_t frames = 0;
         const LONGLONG half = 10000000LL / fps / 2;  // a frame belongs to the time nearest to it
@@ -624,6 +711,32 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
                 if (to != LLONG_MAX && ts >= to - half) {
                     vEnd = true;  // past the end: the rest is not needed
                     r->SetStreamSelection(vIdx, FALSE);
+                    continue;
+                }
+                if (percentDone) *percentDone = static_cast<int>(std::clamp<LONGLONG>((ts - from) * 100 / kept, 0, 99));
+                if (in.nv12) {
+                    ComPtr<IMF2DBuffer2> b;
+                    BYTE *y = nullptr, *start = nullptr;
+                    LONG pitch = 0;
+                    DWORD size = 0;
+                    if (FAILED(buf.As(&b)) || FAILED(b->Lock2DSize(MF2DBuffer_LockFlags_Read, &y, &pitch, &start, &size))) {
+                        err = L"reading a frame failed";
+                        failed = true;
+                        break;
+                    }
+                    const BYTE* uv = y + static_cast<ptrdiff_t>(pitch) * (size / pitch * 2 / 3);  // rows may be padded
+                    if (w.FrameNv12(std::max<LONGLONG>(0, ts - from), [&](uint8_t* d) {
+                            uint8_t* duv = d + static_cast<size_t>(ow) * oh;
+                            if (ow == W && oh == H) {
+                                for (int i = 0; i < H; ++i) memcpy(d + static_cast<size_t>(i) * W, y + static_cast<ptrdiff_t>(i) * pitch, W);
+                                for (int i = 0; i < H / 2; ++i) memcpy(duv + static_cast<size_t>(i) * W, uv + static_cast<ptrdiff_t>(i) * pitch, W);
+                            } else {
+                                DownscalePlane(y, pitch, W, H, d, ow, oh, 1);
+                                DownscalePlane(uv, pitch, W / 2, H / 2, duv, ow / 2, oh / 2, 2);
+                            }
+                        }))
+                        ++frames;
+                    b->Unlock2D();
                     continue;
                 }
                 ComPtr<IMF2DBuffer> b2;
@@ -666,6 +779,8 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
         }
         if (!failed) {
             ok = w.Close();
+            Log(L"Video made: %llu frames, %dx%d, read %s, %s", frames, ow, oh,
+                !in.nv12 ? L"as RGB" : L"as NV12", info.c_str());
             if (!ok) err = L"finishing the file failed";
         }
         // (when failed, the writer is dropped unfinished here and the file deleted below)

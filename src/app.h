@@ -388,6 +388,8 @@ public:
     bool Open(const std::wstring& path, int width, int height, int fps, bool audio, std::wstring& info,
               int quality = 70, int audioKbps = 192, int kbps = 0, int rotation = 0);
     bool Frame(LONGLONG time100ns, const uint32_t* px);
+    // The same with the picture already in the encoder's format (NV12): fill writes it, W x H, no padding.
+    bool FrameNv12(LONGLONG time100ns, const std::function<void(uint8_t*)>& fill);
     bool Audio(LONGLONG time100ns, const int16_t* frames, UINT32 count);  // 48 kHz stereo 16-bit
     bool HasAudio() const;
     bool Close();  // finishes the file
@@ -430,7 +432,8 @@ void Mp4_Thumbs(const std::wstring& path, const std::atomic<bool>& cancel, const
 // Re-encodes a recorded MP4 smaller (size and/or quality), sound included. Runs on any thread.
 // from100 / to100: keep only the frames from..to (100 ns units, trim), sound cut to match.
 bool Mp4_Shrink(const std::wstring& src, const VideoPreset& p, const std::wstring& outPath,
-                const std::atomic<bool>& cancel, std::wstring& err, LONGLONG from100 = 0, LONGLONG to100 = LLONG_MAX);
+                const std::atomic<bool>& cancel, std::wstring& err, LONGLONG from100 = 0, LONGLONG to100 = LLONG_MAX,
+                std::atomic<int>* percentDone = nullptr);
 
 // ---- audio.cpp -----------------------------------------------------------------------------
 // Sound for videos: computer sound (loopback) and/or the microphone, mixed, 48 kHz stereo 16-bit.
@@ -473,7 +476,7 @@ void Recorder_ConvertPick();                      // the same, asking for the fi
 HWND Recorder_Window();              // the save window, for IsDialogMessage
 void Recorder_Test(const RECT& r, int ms, bool video);  // test mode: record r for ms, then save
 int Recorder_BenchVideo(const RECT& r, int ms, const std::wstring& outPath);  // headless MP4 test
-int Recorder_BenchShrink(const std::wstring& in, const std::wstring& out, const VideoPreset& p);  // logs size
+int Recorder_BenchShrink(const std::wstring& in, const std::wstring& out, const VideoPreset& p, int fromMs = 0, int toMs = 0);  // logs size
 int Recorder_Bench(const RECT& r, int ms, const std::wstring& outDir);  // headless: record + all presets
 
 // ---- overlay.cpp ---------------------------------------------------------------------------

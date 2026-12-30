@@ -843,9 +843,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int) {
             LoadSettings();
             return Gif_BenchFile(in, out, kbps);
         }
-        if (!_wcsicmp(argv[1], L"--mp4-shrink") && argc >= 7) {  // in.mp4 out.mp4 percent quality kbps (self-test)
+        if (!_wcsicmp(argv[1], L"--mp4-shrink") && argc >= 7) {  // in.mp4 out.mp4 percent quality kbps [from to, ms] (self-test)
             const VideoPreset p{L"test", L"", L"", _wtoi(argv[4]), _wtoi(argv[5]), _wtoi(argv[6])};
-            return Recorder_BenchShrink(argv[2], argv[3], p);
+            return Recorder_BenchShrink(argv[2], argv[3], p, argc >= 9 ? _wtoi(argv[7]) : 0, argc >= 9 ? _wtoi(argv[8]) : 0);
         }
         if (!_wcsicmp(argv[1], L"--region")) cmd = static_cast<UINT>(CaptureMode::Region);
         else if (!_wcsicmp(argv[1], L"--window")) cmd = static_cast<UINT>(CaptureMode::Window);
