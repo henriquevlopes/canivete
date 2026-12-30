@@ -786,6 +786,8 @@ void Output_EditDone(std::shared_ptr<CaptureResult> r, const std::wstring& path)
     T.last = std::move(r);
 }
 
+std::wstring Output_FreePath(const std::wstring& base, const wchar_t* ext) { return UniquePath(base, ext); }
+
 std::wstring Output_NewPath(const CaptureResult& meta, const wchar_t* ext) {
     SYSTEMTIME t;
     GetLocalTime(&t);

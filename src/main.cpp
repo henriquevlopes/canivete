@@ -17,7 +17,7 @@ HWND g_mainWnd = nullptr;
 
 namespace {
 
-enum : UINT { ID_REGION = 100, ID_WINDOW, ID_FULL, ID_COLOR, ID_GIF, ID_OPEN_FOLDER, ID_SETTINGS, ID_EXIT, ID_RESIZE, ID_RENAME, ID_VIDEO, ID_MAINT, ID_UPDATE, ID_TEXT };
+enum : UINT { ID_REGION = 100, ID_WINDOW, ID_FULL, ID_COLOR, ID_GIF, ID_OPEN_FOLDER, ID_SETTINGS, ID_EXIT, ID_RESIZE, ID_RENAME, ID_VIDEO, ID_MAINT, ID_UPDATE, ID_TEXT, ID_CONVERT };
 constexpr UINT ID_RECENT0 = 200;  // .. 209: recent colors in the tray menu
 constexpr UINT kCmdAlreadyRunning = 99;
 constexpr UINT kCmdSettings = 98;
@@ -433,7 +433,8 @@ void ShowMenu() {
         ReleaseDC(nullptr, screen);
         AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), L"Recent colors");
     }
-    if (FeatureOn(kFeatImages) || FeatureOn(kFeatRename)) group();
+    if (FeatureOn(kFeatImages) || FeatureOn(kFeatRename) || FeatureOn(kFeatVideo)) group();
+    if (FeatureOn(kFeatVideo)) AppendMenuW(m, MF_STRING, ID_CONVERT, L"Convert video…");
     if (FeatureOn(kFeatImages)) AppendMenuW(m, MF_STRING, ID_RESIZE, L"Resize images…");
     if (FeatureOn(kFeatRename)) AppendMenuW(m, MF_STRING, ID_RENAME, L"Rename files…");
     if (FeatureOn(kFeatMaint)) {
@@ -562,6 +563,9 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         switch (LOWORD(wp)) {
         case ID_RESIZE:
             Resizer_Open({});
+            break;
+        case ID_CONVERT:
+            Recorder_ConvertPick();
             break;
         case ID_RENAME:
             Renamer_Open({});
@@ -839,9 +843,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int) {
             LoadSettings();
             return Gif_BenchFile(in, out, kbps);
         }
-        if (!_wcsicmp(argv[1], L"--mp4-shrink") && argc >= 7) {  // in.mp4 out.mp4 percent quality kbps (self-test)
+        if (!_wcsicmp(argv[1], L"--mp4-fit") && argc >= 4)  // in.mp4 out.mp4 [from to, ms]: as for Discord (self-test)
+            return Recorder_BenchFit(argv[2], argv[3], argc >= 6 ? _wtoi(argv[4]) : 0, argc >= 6 ? _wtoi(argv[5]) : 0);
+        if (!_wcsicmp(argv[1], L"--mp4-shrink") && argc >= 7) {  // in.mp4 out.mp4 percent quality kbps [from to, ms] (self-test)
             const VideoPreset p{L"test", L"", L"", _wtoi(argv[4]), _wtoi(argv[5]), _wtoi(argv[6])};
-            return Recorder_BenchShrink(argv[2], argv[3], p);
+            return Recorder_BenchShrink(argv[2], argv[3], p, argc >= 9 ? _wtoi(argv[7]) : 0, argc >= 9 ? _wtoi(argv[8]) : 0);
         }
         if (!_wcsicmp(argv[1], L"--region")) cmd = static_cast<UINT>(CaptureMode::Region);
         else if (!_wcsicmp(argv[1], L"--window")) cmd = static_cast<UINT>(CaptureMode::Window);

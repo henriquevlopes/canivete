@@ -1,7 +1,7 @@
 // The little window the tray icon's left click opens: the latest screenshots, GIFs and videos, newest
 // first, as a grid of big thumbnails. Click one to open it, drag it out to drop the file somewhere, or
-// press the copy button that shows on the tile under the mouse to put it back on the clipboard. The
-// buttons at the bottom open the three folders.
+// press the copy button that shows on the tile under the mouse to put it back on the clipboard. Videos
+// also get a convert button (another size, or one for Discord). The buttons at the bottom open the folders.
 #include "app.h"
 #include "fluent.h"
 #include "theme.h"
@@ -26,8 +26,9 @@ constexpr UINT_PTR kTimerCopied = 1;
 constexpr size_t kMaxItems = 36;  // kept in the grid
 constexpr int kCols = 3;
 constexpr int kVisibleRows = 3;
-// R.hot / R.down: 0..items-1 a tile, kHotCopy+n its copy button, 1000+n a folder button, 2000 the scroll bar.
-constexpr int kHotFolder = 1000, kHotScroll = 2000, kHotCopy = 3000;
+// R.hot / R.down: 0..items-1 a tile, kHotCopy+n its copy button, 4000+n a video's convert button,
+// 1000+n a folder button, 2000 the scroll bar.
+constexpr int kHotFolder = 1000, kHotScroll = 2000, kHotCopy = 3000, kHotConvert = 4000;
 
 struct Entry {
     std::wstring path, name, kind;
@@ -214,6 +215,14 @@ RECT CopyRect(int i) {
     return RECT{t.right - m - s, t.top + m, t.right - m, t.top + m + s};
 }
 
+// The convert button: left of the copy button, only on videos.
+bool CanConvert(int i) { return FeatureOn(kFeatVideo) && R.items[i].kind == L"Video"; }
+RECT ConvertRect(int i) {
+    RECT r = CopyRect(i);
+    OffsetRect(&r, -(r.right - r.left) - Px(4), 0);
+    return r;
+}
+
 RECT ButtonRect(int n) {
     RECT c;
     GetClientRect(R.hwnd, &c);
@@ -234,13 +243,16 @@ int HitTest(POINT p) {
         const int n = static_cast<int>(i);
         RECT r = TileRect(n);
         if (!PtInRect(&r, p)) continue;
-        RECT c = CopyRect(n);
+        RECT c = CopyRect(n), v = ConvertRect(n);
+        if (CanConvert(n) && PtInRect(&v, p)) return kHotConvert + n;
         return PtInRect(&c, p) ? kHotCopy + n : n;
     }
     return -1;
 }
 
-int TileOf(int hit) { return hit >= kHotCopy ? hit - kHotCopy : hit >= 0 && hit < kHotFolder ? hit : -1; }
+int TileOf(int hit) {
+    return hit >= kHotConvert ? hit - kHotConvert : hit >= kHotCopy ? hit - kHotCopy : hit >= 0 && hit < kHotFolder ? hit : -1;
+}
 
 void DrawThumb(HDC mem, HDC dc, const Entry& e, const RECT& tr) {
     const Palette& p = Pal();
@@ -303,18 +315,22 @@ void Paint(HDC dc) {
         DrawTextW(mem, e.name.c_str(), -1, &n1, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         RECT n2{tx, ty + Px(17), tr, ty + Px(35)};
         SetTextColor(mem, p.grey);
-        const std::wstring sub = e.kind + L"  ·  " + Ago(e.when);
+        const std::wstring sub =  // over the convert button: what it does
+            R.hot == kHotConvert + n ? L"Convert, e.g. for Discord" : e.kind + L"  ·  " + Ago(e.when);
         DrawTextW(mem, sub.c_str(), -1, &n2, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         // The copy button only on the tile under the mouse (and while its check mark shows).
         if (hot || R.copied == n) {
-            const RECT cr = CopyRect(n);
-            const bool bhot = R.hot == kHotCopy + n, pressed = R.down == kHotCopy + n && bhot;
-            const COLORREF fill = pressed ? Fluent_Mix(p.card, p.text, 0.14f)
-                                  : bhot  ? Fluent_Mix(p.card, p.text, 0.08f)
-                                          : p.card;
-            Fluent_RoundRect(mem, cr, static_cast<float>(Px(4)), fill, p.cardStroke);
+            auto button = [&](const RECT& br, int id, wchar_t glyph, COLORREF color) {
+                const bool bhot = R.hot == id, pressed = R.down == id && bhot;
+                const COLORREF fill = pressed ? Fluent_Mix(p.card, p.text, 0.14f)
+                                      : bhot  ? Fluent_Mix(p.card, p.text, 0.08f)
+                                              : p.card;
+                Fluent_RoundRect(mem, br, static_cast<float>(Px(4)), fill, p.cardStroke);
+                Fluent_DrawGlyph(mem, br, glyph, 16, R.dpi, color);
+            };
             const bool done = R.copied == n;
-            Fluent_DrawGlyph(mem, cr, done ? Glyph::CheckMark : Glyph::Copy, 16, R.dpi, done ? p.success : p.text);
+            button(CopyRect(n), kHotCopy + n, done ? Glyph::CheckMark : Glyph::Copy, done ? p.success : p.text);
+            if (CanConvert(n)) button(ConvertRect(n), kHotConvert + n, Glyph::Switch, p.text);
         }
     }
     RestoreDC(mem, clip);
@@ -488,7 +504,11 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         int hit = HitTest(POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (TileOf(hit) >= 0 && hit != down) hit = -1;  // pressed on one thing, let go on another
-        if (hit >= kHotCopy) {
+        if (hit >= kHotConvert) {
+            const std::wstring path = R.items[hit - kHotConvert].path;
+            Hide();
+            Recorder_Convert(path);
+        } else if (hit >= kHotCopy) {
             CopyItem(hit - kHotCopy);  // the window stays open: the check mark says it worked
         } else if (hit >= kHotFolder && hit < kHotScroll) {
             Hide();

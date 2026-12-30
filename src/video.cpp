@@ -7,6 +7,8 @@
 #include "app.h"
 
 #include <codecapi.h>
+#include <d3d11.h>
+#include <d3d10.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -91,6 +93,8 @@ struct Mp4Writer::Impl {
     int W = 0, H = 0, fps = 30;
     int quality = 70, audioKbps = 192;
     int kbps = 0;  // > 0: this exact bitrate (a size to stay under), no quality mode
+    int rotation = 0;  // players turn the picture by this (phone videos), 0 / 90 / 180 / 270
+    int gopSecs = 2;
     LONGLONG last = -1;
     bool hw = true;
     bool mfStarted = false;
@@ -153,6 +157,7 @@ static bool TryOpen(Mp4Writer::Impl& p, bool hw, bool quality, std::wstring& inf
     MFSetAttributeSize(out.Get(), MF_MT_FRAME_SIZE, p.W, p.H);
     MFSetAttributeRatio(out.Get(), MF_MT_FRAME_RATE, p.fps, 1);
     MFSetAttributeRatio(out.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (p.rotation) out->SetUINT32(MF_MT_VIDEO_ROTATION, static_cast<UINT32>(p.rotation));
     SetColorInfo(out.Get());
     if (FAILED(p.w->AddStream(out.Get(), &p.stream))) return false;
 
@@ -168,7 +173,7 @@ static bool TryOpen(Mp4Writer::Impl& p, bool hw, bool quality, std::wstring& inf
 
     ComPtr<IMFAttributes> enc;
     MFCreateAttributes(&enc, 4);
-    enc->SetUINT32(CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(p.fps * 2));  // a keyframe every 2 s
+    enc->SetUINT32(CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(p.fps * p.gopSecs));  // time between keyframes
     if (quality) {
         enc->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality);
         enc->SetUINT32(CODECAPI_AVEncCommonQuality, static_cast<UINT32>(p.quality));
@@ -193,11 +198,13 @@ static bool TryOpen(Mp4Writer::Impl& p, bool hw, bool quality, std::wstring& inf
 }
 
 bool Mp4Writer::Open(const std::wstring& path, int w, int h, int fps, bool audio, std::wstring& info, int quality,
-                     int audioKbps, int kbps) {
+                     int audioKbps, int kbps, int rotation, int gopSecs) {
     Impl& p = *p_;
     if (w < 2 || h < 2 || (w & 1) || (h & 1)) return false;
     p.quality = std::clamp(quality, 1, 100);
     p.kbps = std::max(0, kbps);
+    p.rotation = rotation;
+    p.gopSecs = gopSecs;
     p.audioKbps = audioKbps <= 96 ? 96 : audioKbps <= 128 ? 128 : audioKbps <= 160 ? 160 : 192;
     if (!p.mfStarted) {
         if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return false;
@@ -222,6 +229,10 @@ bool Mp4Writer::Open(const std::wstring& path, int w, int h, int fps, bool audio
 }
 
 bool Mp4Writer::Frame(LONGLONG time100ns, const uint32_t* px) {
+    return FrameNv12(time100ns, [&](uint8_t* d) { ToNv12(px, p_->W, p_->H, d); });
+}
+
+bool Mp4Writer::FrameNv12(LONGLONG time100ns, const std::function<void(uint8_t*)>& fill) {
     Impl& p = *p_;
     if (!p.w || time100ns <= p.last) return false;
     const DWORD bytes = static_cast<DWORD>(p.W) * p.H * 3 / 2;
@@ -229,7 +240,7 @@ bool Mp4Writer::Frame(LONGLONG time100ns, const uint32_t* px) {
     if (FAILED(MFCreateMemoryBuffer(bytes, &buf))) return false;
     BYTE* d = nullptr;
     if (FAILED(buf->Lock(&d, nullptr, nullptr))) return false;
-    ToNv12(px, p.W, p.H, d);
+    fill(d);
     buf->Unlock();
     buf->SetCurrentLength(bytes);
     ComPtr<IMFSample> s;
@@ -348,7 +359,250 @@ struct MfScope {
     }
 };
 
+// Shrinks one NV12 plane the same way: step 1 = brightness, step 2 = the two color values side by side.
+void DownscaleRows(const BYTE* src, LONG pitch, int sw, int sh, BYTE* dst, int dw, int dh, int step, int yBegin, int yEnd) {
+    std::vector<int> x0(static_cast<size_t>(dw) + 1);
+    for (int x = 0; x <= dw; ++x) x0[x] = static_cast<int>(static_cast<int64_t>(x) * sw / dw);
+    std::vector<uint32_t> col(static_cast<size_t>(sw) * step);
+    for (int y = yBegin; y < yEnd; ++y) {
+        const int ya = static_cast<int>(static_cast<int64_t>(y) * sh / dh);
+        const int yb = std::max(ya + 1, static_cast<int>(static_cast<int64_t>(y + 1) * sh / dh));
+        std::fill(col.begin(), col.end(), 0u);
+        for (int yy = ya; yy < yb; ++yy) {
+            const BYTE* row = src + static_cast<ptrdiff_t>(yy) * pitch;
+            for (int i = 0; i < sw * step; ++i) col[i] += row[i];
+        }
+        BYTE* out = dst + static_cast<size_t>(y) * dw * step;
+        for (int x = 0; x < dw; ++x) {
+            const int xa = x0[x], xb = std::max(xa + 1, x0[x + 1]);
+            const uint32_t n = static_cast<uint32_t>((yb - ya) * (xb - xa));
+            for (int c = 0; c < step; ++c) {
+                uint32_t v = 0;
+                for (int xx = xa; xx < xb; ++xx) v += col[static_cast<size_t>(xx) * step + c];
+                out[x * step + c] = static_cast<BYTE>((v + n / 2) / n);
+            }
+        }
+    }
+}
+
+void DownscalePlane(const BYTE* src, LONG pitch, int sw, int sh, BYTE* dst, int dw, int dh, int step) {
+    // A band of rows per thread (a few: other choices may be being made at the same time).
+    const int n = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 4, 1, 5);
+    std::thread t[5];
+    for (int i = 1; i < n; ++i)
+        t[i] = std::thread([=] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            DownscaleRows(src, pitch, sw, sh, dst, dw, dh, step, dh * i / n, dh * (i + 1) / n);
+        });
+    DownscaleRows(src, pitch, sw, sh, dst, dw, dh, step, 0, dh / n);
+    for (int i = 1; i < n; ++i) t[i].join();
+}
+
+// A graphics card device for decoding, null when there is none (then the processor decodes).
+ComPtr<IMFDXGIDeviceManager> VideoDevice() {
+    ComPtr<ID3D11Device> dev;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                 D3D11_SDK_VERSION, &dev, nullptr, nullptr)))
+        return nullptr;
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
+    UINT token = 0;
+    ComPtr<IMFDXGIDeviceManager> m;
+    if (FAILED(MFCreateDXGIDeviceManager(&token, &m)) || FAILED(m->ResetDevice(dev.Get(), token))) return nullptr;
+    return m;
+}
+
+// A video file opened for reading, its picture decoded to RGB32 and every other stream still off.
+// nv12: the decoder's own format instead (much faster), when its colors are the ones Mp4Writer writes.
+struct Source {
+    ComPtr<IMFSourceReader> r;
+    DWORD vIdx = MAXDWORD, aIdx = MAXDWORD;
+    int W = 0, H = 0, fps = 30;  // even: the encoders need it
+    int rotation = 0;            // how far players turn the picture (phone videos)
+    UINT32 fw = 0, fh = 0;       // decoded frame size (may be padded, e.g. 1088 for 1080)
+    bool nv12 = false;
+};
+
+bool OpenSource(const std::wstring& src, Source& s, std::wstring& err, bool nv12 = false, IMFDXGIDeviceManager* gpu = nullptr) {
+    ComPtr<IMFAttributes> a;
+    MFCreateAttributes(&a, 3);
+    if (!nv12) a->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);  // decoder output turned into RGB32
+    if (nv12 && gpu) {
+        a->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, gpu);
+        a->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    }
+    if (FAILED(MFCreateSourceReaderFromURL(src.c_str(), a.Get(), &s.r))) {
+        err = L"can't read the recording";
+        return false;
+    }
+    for (DWORD i = 0;; ++i) {
+        ComPtr<IMFMediaType> t;
+        if (FAILED(s.r->GetNativeMediaType(i, 0, &t))) break;
+        GUID major{};
+        t->GetGUID(MF_MT_MAJOR_TYPE, &major);
+        if (major == MFMediaType_Video && s.vIdx == MAXDWORD) {
+            s.vIdx = i;
+            UINT32 w = 0, h = 0, n = 0, d = 0;
+            MFGetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, &w, &h);
+            s.W = static_cast<int>(w);
+            s.H = static_cast<int>(h);
+            if (SUCCEEDED(MFGetAttributeRatio(t.Get(), MF_MT_FRAME_RATE, &n, &d)) && d && n)
+                s.fps = std::clamp(static_cast<int>((n + d / 2) / d), 1, 120);
+            s.rotation = static_cast<int>(MFGetAttributeUINT32(t.Get(), MF_MT_VIDEO_ROTATION, 0));
+        } else if (major == MFMediaType_Audio && s.aIdx == MAXDWORD)
+            s.aIdx = i;
+    }
+    if (s.vIdx == MAXDWORD || s.W < 2 || s.H < 2) {
+        err = L"no picture in the recording";
+        return false;
+    }
+    s.r->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    s.r->SetStreamSelection(s.vIdx, TRUE);
+    ComPtr<IMFMediaType> vt, cur;
+    MFCreateMediaType(&vt);
+    vt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    vt->SetGUID(MF_MT_SUBTYPE, nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+    if (FAILED(s.r->SetCurrentMediaType(s.vIdx, nullptr, vt.Get())) || FAILED(s.r->GetCurrentMediaType(s.vIdx, &cur))) {
+        err = L"can't decode the picture";
+        return false;
+    }
+    if (nv12 && !MFGetAttributeUINT32(cur.Get(), MF_MT_YUV_MATRIX, 0)) {
+        // The file doesn't say which colors it has: the video itself may, known once a picture is decoded.
+        for (int i = 0; i < 100; ++i) {
+            DWORD flags = 0;
+            ComPtr<IMFSample> pic;
+            if (FAILED(s.r->ReadSample(s.vIdx, 0, nullptr, &flags, nullptr, &pic)) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)))
+                return false;
+            if (pic) break;
+        }
+        PROPVARIANT start;
+        PropVariantInit(&start);
+        start.vt = VT_I8;
+        cur.Reset();
+        if (FAILED(s.r->GetCurrentMediaType(s.vIdx, &cur)) || FAILED(s.r->SetCurrentPosition(GUID_NULL, start))) return false;
+    }
+    MFGetAttributeSize(cur.Get(), MF_MT_FRAME_SIZE, &s.fw, &s.fh);
+    if (nv12) {
+        MFVideoArea crop{};  // a picture that doesn't start in the corner: the slow way knows about it
+        const bool cropped = SUCCEEDED(cur->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&crop), sizeof(crop), nullptr)) &&
+                             (crop.OffsetX.value || crop.OffsetY.value);
+        // An HD video that says nothing about its colors has BT.709 ones (Windows takes it the same way).
+        const UINT32 matrix = MFGetAttributeUINT32(cur.Get(), MF_MT_YUV_MATRIX, s.fh >= 720 ? MFVideoTransferMatrix_BT709 : 0);
+        if (cropped || matrix != MFVideoTransferMatrix_BT709 ||
+            MFGetAttributeUINT32(cur.Get(), MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235) != MFNominalRange_16_235 ||
+            MFGetAttributeUINT32(cur.Get(), MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive) == MFVideoInterlace_FieldInterleavedUpperFirst ||
+            MFGetAttributeUINT32(cur.Get(), MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive) == MFVideoInterlace_FieldInterleavedLowerFirst)
+            return false;
+        s.nv12 = true;
+    }
+    s.W = std::min<int>(s.W, static_cast<int>(s.fw)) & ~1;
+    s.H = std::min<int>(s.H, static_cast<int>(s.fh)) & ~1;
+    return true;
+}
+
+uint32_t DurationMs(IMFSourceReader* r) {
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    uint32_t ms = 0;
+    if (SUCCEEDED(r->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &v)) &&
+        v.vt == VT_UI8)
+        ms = static_cast<uint32_t>(v.uhVal.QuadPart / 10000);
+    PropVariantClear(&v);
+    return ms;
+}
+
+// The picture as players show it, for a video that carries a rotation.
+Image Turned(Image in, int rotation) {
+    if (rotation != 90 && rotation != 180 && rotation != 270) return in;
+    Image out;
+    out.w = rotation == 180 ? in.w : in.h;
+    out.h = rotation == 180 ? in.h : in.w;
+    out.px.resize(in.px.size());
+    for (int y = 0; y < in.h; ++y)
+        for (int x = 0; x < in.w; ++x) {
+            const int ox = rotation == 90 ? in.h - 1 - y : rotation == 180 ? in.w - 1 - x : y;
+            const int oy = rotation == 90 ? x : rotation == 180 ? in.h - 1 - y : in.w - 1 - x;
+            out.px[static_cast<size_t>(oy) * out.w + ox] = in.px[static_cast<size_t>(y) * in.w + x];
+        }
+    return out;
+}
+
 }  // namespace
+
+bool Mp4_Probe(const std::wstring& path, VideoInfo& info, std::wstring& err) {
+    MfScope mf;
+    Source s;
+    if (!mf.mf || !OpenSource(path, s, err)) return false;
+    info.w = s.W;
+    info.h = s.H;
+    if (s.rotation == 90 || s.rotation == 270) std::swap(info.w, info.h);
+    info.fps = s.fps;
+    info.sound = s.aIdx != MAXDWORD;
+    info.durationMs = DurationMs(s.r.Get());
+    // Some files open fine but can't be decoded by Windows: the first picture tells.
+    for (;;) {
+        DWORD flags = 0;
+        ComPtr<IMFSample> sample;
+        if (FAILED(s.r->ReadSample(s.vIdx, 0, nullptr, &flags, nullptr, &sample)) ||
+            (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
+            err = L"can't decode the picture";
+            return false;
+        }
+        if (sample) return true;
+    }
+}
+
+void Mp4_Thumbs(const std::wstring& path, const std::atomic<bool>& cancel, const std::function<void(TrimThumb&&)>& add) {
+    MfScope mf;
+    Source s;
+    std::wstring err;
+    if (!mf.mf || !OpenSource(path, s, err)) return;
+    const LONGLONG step = std::max<LONGLONG>(100, DurationMs(s.r.Get()) / 100) * 10000;
+    // Short videos are read through; in longer ones each picture is the keyframe a jump lands on.
+    const bool jump = step > 6000000;
+    const double f = std::min({1.0, 360.0 / std::max(s.W, s.H), 200.0 / std::min(s.W, s.H)});
+    const int tw = std::max(1, static_cast<int>(s.W * f)), th = std::max(1, static_cast<int>(s.H * f));
+    LONGLONG next = 0, last = -1;
+    while (!cancel) {
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        ComPtr<IMFSample> sample;
+        if (FAILED(s.r->ReadSample(s.vIdx, 0, nullptr, &flags, &ts, &sample)) ||
+            (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)))
+            return;
+        if (!sample || (!jump && ts < next)) continue;
+        ComPtr<IMFMediaBuffer> buf;
+        BYTE* d = nullptr;
+        LONG pitch = 0;
+        if (ts > last && SUCCEEDED(sample->GetBufferByIndex(0, &buf))) {
+            ComPtr<IMF2DBuffer> b2;
+            const bool locked2d = SUCCEEDED(buf.As(&b2)) && SUCCEEDED(b2->Lock2D(&d, &pitch));
+            if (!locked2d) {
+                if (FAILED(buf->Lock(&d, nullptr, nullptr))) return;
+                pitch = static_cast<LONG>(s.fw) * 4;
+            }
+            TrimThumb t;
+            t.ms = static_cast<uint32_t>(ts / 10000);
+            t.img.w = tw;
+            t.img.h = th;
+            t.img.px.resize(static_cast<size_t>(tw) * th);
+            Downscale(d, pitch, s.W, s.H, t.img.px.data(), tw, th);
+            if (locked2d) b2->Unlock2D();
+            else buf->Unlock();
+            t.img = Turned(std::move(t.img), s.rotation);
+            add(std::move(t));
+            last = ts;
+        }
+        next += step;
+        if (jump) {
+            PROPVARIANT v;
+            PropVariantInit(&v);
+            v.vt = VT_I8;
+            v.hVal.QuadPart = next;
+            if (FAILED(s.r->SetCurrentPosition(GUID_NULL, v))) return;
+        }
+    }
+}
 
 void Mp4_ShrinkSize(int w, int h, int percent, bool busy, int& outW, int& outH) {
     double f = busy ? std::clamp(percent, 1, 100) / 100.0 : 1.0;
@@ -379,10 +633,141 @@ void Mp4_Downscale(const uint32_t* src, int sw, int sh, uint32_t* dst, int dw, i
     for (int i = 1; i < n; ++i) t[i].join();
 }
 
+namespace {
+const wchar_t kTooBig[] = L"still over the limit";
+
+// Size of a file that may still be being written (the folder's own listing lags behind).
+uint64_t SizeNow(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    LARGE_INTEGER n{};
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    GetFileSizeEx(f, &n);
+    CloseHandle(f);
+    return static_cast<uint64_t>(n.QuadPart);
+}
+
+// H.264 with AAC sound (or none) in an .mp4: plays in Discord as it is. ms: how long it is.
+bool PlaysAnywhere(const std::wstring& path, uint32_t& ms) {
+    ComPtr<IMFSourceReader> r;
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &r))) return false;
+    ms = DurationMs(r.Get());
+    bool video = false;
+    for (DWORD i = 0;; ++i) {
+        ComPtr<IMFMediaType> t;
+        if (FAILED(r->GetNativeMediaType(i, 0, &t))) break;
+        GUID major{}, sub{};
+        t->GetGUID(MF_MT_MAJOR_TYPE, &major);
+        t->GetGUID(MF_MT_SUBTYPE, &sub);
+        if (major == MFMediaType_Video) {
+            if (sub != MFVideoFormat_H264 && sub != MFVideoFormat_H264_ES) return false;
+            video = true;
+        } else if (major == MFMediaType_Audio && sub != MFAudioFormat_AAC)
+            return false;
+    }
+    return video && path.size() > 4 && !_wcsicmp(path.c_str() + path.size() - 4, L".mp4");
+}
+}  // namespace
+
+bool Mp4_Fit(const std::wstring& src, const std::wstring& outPath, uint64_t maxBytes, const std::atomic<bool>& cancel,
+             std::wstring& err, uint64_t& size, LONGLONG from, LONGLONG to, std::atomic<int>* percentDone) {
+    std::atomic<int> own{0};
+    if (!percentDone) percentDone = &own;
+    size = 0;
+    const uint64_t srcBytes = SizeNow(src);
+    uint32_t ms = 0;
+    bool plays = false;
+    {
+        MfScope mf;
+        if (mf.mf) plays = PlaysAnywhere(src, ms);
+    }
+    const LONGLONG whole = std::max<LONGLONG>(1, ms * 10000LL);
+    const bool cut = from > 0 || to < whole - 500000;  // (the timeline ends within a frame of the video)
+    if (plays && !cut && srcBytes && srcBytes <= maxBytes && CopyFileW(src.c_str(), outPath.c_str(), FALSE)) {
+        size = srcBytes;
+        Log(L"Small enough as it is");
+        return true;
+    }
+    const double part = std::clamp(static_cast<double>(std::min(to, whole) - from) / whole, 0.0, 1.0);
+    // Measured on 2560x1392 screen recordings: the size goes up about 2.8% with each step of quality, and recordings
+    // are made at 70. The whole picture at quality 5 is easier to read than a smaller one of the same size.
+    constexpr double kStep = 0.028;
+    constexpr int kLowest = 5, kHighest = 70;
+    const double target = maxBytes * 0.92;
+    double q = kHighest + std::log(target / std::max(1.0, srcBytes * part)) / kStep;
+    int percent = 100, bestQ = 0;
+    // Too long for that: a smaller picture, at a quality that keeps its edges clean (size goes with its width).
+    constexpr int kSmallerQuality = 40;
+    const auto smaller = [&](double atLowest) {
+        percent = std::clamp(static_cast<int>(percent * 0.9 * target / atLowest), 10, 90);
+        q = kSmallerQuality;
+    };
+    const double guess = srcBytes * part * std::exp((kLowest - kHighest) * kStep);
+    if (guess > target * 1.6) smaller(guess);
+    double lowQ = 0, lowSize = 0, highQ = 0, highSize = 0;  // the nearest that fits, and that doesn't
+    std::wstring best;
+    for (int attempt = 0; attempt < 5 && !cancel; ++attempt) {
+        const int quality = std::clamp(static_cast<int>(std::lround(q)), kLowest, kHighest);
+        if (best.size() && (quality <= bestQ || (highQ > 0 && quality >= highQ))) break;  // nothing between them
+        VideoPreset vp{L"discord", L"", L"", percent, quality, 96};
+        vp.maxBytes = maxBytes;
+        const std::wstring file = best.empty() ? outPath : outPath + L".try.mp4";
+        *percentDone = 0;
+        const bool ok = Mp4_Shrink(src, vp, file, cancel, err, from, to, percentDone);
+        if (!ok && err != kTooBig) break;
+        size = ok ? SizeNow(file) : 0;
+        const bool fits = ok && size <= maxBytes;
+        // One stopped halfway: what it would have come to.
+        const double full = ok ? static_cast<double>(size) : maxBytes * 100.0 / std::max(3, percentDone->load());
+        Log(L"Fit: %d%% size, quality %d: %.1f MB%s", percent, quality, full / 1e6, ok ? L"" : L" (guessed, stopped)");
+        if (fits) {
+            if (!best.empty() && !MoveFileExW(file.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(file.c_str());
+            best = outPath;
+            bestQ = quality;
+            lowQ = quality;
+            lowSize = full;
+            if (quality == kHighest || full > maxBytes * (percent < 100 ? 0.6 : 0.75)) break;
+        } else {
+            DeleteFileW(file.c_str());
+            size = static_cast<uint64_t>(full);
+            highQ = quality;
+            highSize = full;
+            if (quality == kLowest && best.empty()) {
+                smaller(full);
+                highQ = 0;
+                continue;
+            }
+        }
+        if (lowQ > 0 && highQ > lowQ && highSize > lowSize)
+            q = lowQ + (highQ - lowQ) * std::log(target / lowSize) / std::log(highSize / lowSize);
+        else
+            q = quality + std::log(target / full) / kStep;
+    }
+    if (!best.empty()) {
+        size = SizeNow(outPath);
+        err.clear();
+        return !cancel;
+    }
+    // Very long: a bitrate and the picture size that goes with it.
+    int kbps = std::clamp(static_cast<int>(maxBytes * 8 * 0.93 / std::max(1.0, whole * part / 1e7) / 1000) - 96, 100, 8000);
+    for (int attempt = 0; attempt < 2 && !cancel && (err.empty() || err == kTooBig); ++attempt) {
+        const bool ok = Mp4_Shrink(src, {L"discord", L"", L"", 100, 70, 96, kbps}, outPath, cancel, err, from, to, percentDone);
+        if (!ok) break;
+        size = SizeNow(outPath);
+        if (size <= maxBytes) return true;
+        DeleteFileW(outPath.c_str());
+        kbps = std::max(100, static_cast<int>(kbps * 0.9 * maxBytes / size));
+        err = kTooBig;
+    }
+    if (cancel) DeleteFileW(outPath.c_str());
+    return false;
+}
+
 // from / to (100 ns) trim the video: frames are kept by their time (to the frame), sound to the
 // sample, and both move up by `from`, so they stay in step.
 bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstring& outPath,
-                const std::atomic<bool>& cancel, std::wstring& err, LONGLONG from, LONGLONG to) {
+                const std::atomic<bool>& cancel, std::wstring& err, LONGLONG from, LONGLONG to,
+                std::atomic<int>* percentDone) {
     from = std::max<LONGLONG>(0, from);
     if (to <= from) to = from + 1;
     MfScope mf;
@@ -392,57 +777,16 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
     }
     bool ok = false;
     {
-        ComPtr<IMFAttributes> a;
-        MFCreateAttributes(&a, 1);
-        a->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);  // decoder output turned into RGB32
-        ComPtr<IMFSourceReader> r;
-        if (FAILED(MFCreateSourceReaderFromURL(src.c_str(), a.Get(), &r))) {
-            err = L"can't read the recording";
+        // Fastest first: decoded by the graphics card, by the processor, then through RGB (any other colors).
+        const ComPtr<IMFDXGIDeviceManager> gpu = VideoDevice();
+        Source in;
+        if (!(gpu && OpenSource(src, in, err, true, gpu.Get())) && !(in = {}, OpenSource(src, in, err, true)) &&
+            !(in = {}, OpenSource(src, in, err)))
             return false;
-        }
-        // Find the streams.
-        DWORD vIdx = MAXDWORD, aIdx = MAXDWORD;
-        int W = 0, H = 0, fps = 30;
-        for (DWORD i = 0;; ++i) {
-            ComPtr<IMFMediaType> t;
-            if (FAILED(r->GetNativeMediaType(i, 0, &t))) break;
-            GUID major{};
-            t->GetGUID(MF_MT_MAJOR_TYPE, &major);
-            if (major == MFMediaType_Video && vIdx == MAXDWORD) {
-                vIdx = i;
-                UINT32 w = 0, h = 0, n = 0, d = 0;
-                MFGetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, &w, &h);
-                W = static_cast<int>(w);
-                H = static_cast<int>(h);
-                if (SUCCEEDED(MFGetAttributeRatio(t.Get(), MF_MT_FRAME_RATE, &n, &d)) && d && n)
-                    fps = std::clamp(static_cast<int>((n + d / 2) / d), 1, 120);
-            } else if (major == MFMediaType_Audio && aIdx == MAXDWORD)
-                aIdx = i;
-        }
-        if (vIdx == MAXDWORD || W < 2 || H < 2) {
-            err = L"no picture in the recording";
-            return false;
-        }
-        r->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
-        r->SetStreamSelection(vIdx, TRUE);
-        ComPtr<IMFMediaType> vt;
-        MFCreateMediaType(&vt);
-        vt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        vt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-        if (FAILED(r->SetCurrentMediaType(vIdx, nullptr, vt.Get()))) {
-            err = L"can't decode the picture";
-            return false;
-        }
-        UINT32 fw = 0, fh = 0;  // decoded frame size (may be padded, e.g. 1088 for 1080)
-        {
-            ComPtr<IMFMediaType> cur;
-            r->GetCurrentMediaType(vIdx, &cur);
-            MFGetAttributeSize(cur.Get(), MF_MT_FRAME_SIZE, &fw, &fh);
-        }
-        if (static_cast<int>(fw) < W || static_cast<int>(fh) < H) {
-            W = std::min<int>(W, static_cast<int>(fw)) & ~1;
-            H = std::min<int>(H, static_cast<int>(fh)) & ~1;
-        }
+        IMFSourceReader* const r = in.r.Get();
+        const DWORD vIdx = in.vIdx, aIdx = in.aIdx;
+        const int W = in.W, H = in.H, fps = in.fps;
+        const UINT32 fw = in.fw;
         bool sound = false;
         if (aIdx != MAXDWORD) {
             ComPtr<IMFMediaType> at;
@@ -460,28 +804,28 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
         }
 
         bool busy = false;
+        LONGLONG kept = to - from;  // of the part that is kept
         {
-            PROPVARIANT v;
-            PropVariantInit(&v);
             WIN32_FILE_ATTRIBUTE_DATA fa;
-            if (SUCCEEDED(r->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &v)) &&
-                v.vt == VT_UI8 && GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &fa))
-                busy = Mp4_IsBusy((static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow,
-                                  static_cast<uint32_t>(v.uhVal.QuadPart / 10000), W, H);
-            PropVariantClear(&v);
+            const uint32_t ms = DurationMs(r);
+            kept = std::max<LONGLONG>(1, std::min(to, ms * 10000LL) - from);
+            if (ms && GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &fa))
+                busy = Mp4_IsBusy((static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow, ms, W, H);
         }
         int ow = W, oh = H;
         if (vp.videoKbps > 0) Mp4_FitSize(W, H, fps, vp.videoKbps, ow, oh);
+        else if (vp.maxBytes) Mp4_ShrinkSize(W, H, vp.percent, true, ow, oh);
         else Mp4_ShrinkSize(W, H, vp.percent, busy, ow, oh);
 
         Mp4Writer w;
         std::wstring info;
-        if (!w.Open(outPath, ow, oh, fps, sound, info, vp.quality ? vp.quality : 70, vp.audioKbps, vp.videoKbps)) {
+        if (!w.Open(outPath, ow, oh, fps, sound, info, vp.quality ? vp.quality : 70, vp.audioKbps, vp.videoKbps,
+                    in.rotation, vp.maxBytes ? 10 : 2)) {  // fewer keyframes: more room for the picture
             err = L"no encoder";
             return false;
         }
         sound = sound && w.HasAudio();
-        std::vector<uint32_t> frame(static_cast<size_t>(ow) * oh);
+        std::vector<uint32_t> frame(in.nv12 ? 0 : static_cast<size_t>(ow) * oh);
         bool vEnd = false, aEnd = !sound, failed = false;
         uint64_t frames = 0;
         const LONGLONG half = 10000000LL / fps / 2;  // a frame belongs to the time nearest to it
@@ -506,6 +850,11 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
                 else aEnd = true;
             }
             if (!s) continue;
+            if (vp.maxBytes && idx == vIdx && frames % 60 == 59 && SizeNow(outPath) > vp.maxBytes) {
+                err = kTooBig;
+                failed = true;
+                break;
+            }
             ComPtr<IMFMediaBuffer> buf;
             if (FAILED(s->GetBufferByIndex(0, &buf))) continue;
             if (idx == vIdx) {
@@ -513,6 +862,32 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
                 if (to != LLONG_MAX && ts >= to - half) {
                     vEnd = true;  // past the end: the rest is not needed
                     r->SetStreamSelection(vIdx, FALSE);
+                    continue;
+                }
+                if (percentDone) *percentDone = static_cast<int>(std::clamp<LONGLONG>((ts - from) * 100 / kept, 0, 99));
+                if (in.nv12) {
+                    ComPtr<IMF2DBuffer2> b;
+                    BYTE *y = nullptr, *start = nullptr;
+                    LONG pitch = 0;
+                    DWORD size = 0;
+                    if (FAILED(buf.As(&b)) || FAILED(b->Lock2DSize(MF2DBuffer_LockFlags_Read, &y, &pitch, &start, &size))) {
+                        err = L"reading a frame failed";
+                        failed = true;
+                        break;
+                    }
+                    const BYTE* uv = y + static_cast<ptrdiff_t>(pitch) * (size / pitch * 2 / 3);  // rows may be padded
+                    if (w.FrameNv12(std::max<LONGLONG>(0, ts - from), [&](uint8_t* d) {
+                            uint8_t* duv = d + static_cast<size_t>(ow) * oh;
+                            if (ow == W && oh == H) {
+                                for (int i = 0; i < H; ++i) memcpy(d + static_cast<size_t>(i) * W, y + static_cast<ptrdiff_t>(i) * pitch, W);
+                                for (int i = 0; i < H / 2; ++i) memcpy(duv + static_cast<size_t>(i) * W, uv + static_cast<ptrdiff_t>(i) * pitch, W);
+                            } else {
+                                DownscalePlane(y, pitch, W, H, d, ow, oh, 1);
+                                DownscalePlane(uv, pitch, W / 2, H / 2, duv, ow / 2, oh / 2, 2);
+                            }
+                        }))
+                        ++frames;
+                    b->Unlock2D();
                     continue;
                 }
                 ComPtr<IMF2DBuffer> b2;
@@ -555,6 +930,8 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
         }
         if (!failed) {
             ok = w.Close();
+            Log(L"Video made: %llu frames, %dx%d, read %s, %s", frames, ow, oh,
+                !in.nv12 ? L"as RGB" : L"as NV12", info.c_str());
             if (!ok) err = L"finishing the file failed";
         }
         // (when failed, the writer is dropped unfinished here and the file deleted below)

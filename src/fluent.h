@@ -34,7 +34,8 @@ constexpr wchar_t Save = 0xE74E, Copy = 0xE8C8, Paste = 0xE77F, Undo = 0xE7A7, R
                   Back = 0xE72B, Add = 0xE710, Camera = 0xE722, Video = 0xE714, Pin = 0xE718, Sync = 0xE895,
                   More = 0xE712, ChevronDown = 0xE70D, Home = 0xE80F, AllApps = 0xE71D, Power = 0xE7E8,
                   Health = 0xE95E, Color = 0xE790, Photo = 0xE91B, Rename = 0xE8AC, Repair = 0xE90F,
-                  Slideshow = 0xE786, Broom = 0xEA99, Record = 0xE7C8, Stop = 0xE71A;
+                  Slideshow = 0xE786, Broom = 0xEA99, Record = 0xE7C8, Stop = 0xE71A,
+                  Switch = 0xE8AB;
 }
 
 int Fluent_Px(UINT dpi, int v);   // 96-DPI pixels at dpi
