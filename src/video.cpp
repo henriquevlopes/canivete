@@ -94,6 +94,7 @@ struct Mp4Writer::Impl {
     int quality = 70, audioKbps = 192;
     int kbps = 0;  // > 0: this exact bitrate (a size to stay under), no quality mode
     int rotation = 0;  // players turn the picture by this (phone videos), 0 / 90 / 180 / 270
+    int gopSecs = 2;
     LONGLONG last = -1;
     bool hw = true;
     bool mfStarted = false;
@@ -172,7 +173,7 @@ static bool TryOpen(Mp4Writer::Impl& p, bool hw, bool quality, std::wstring& inf
 
     ComPtr<IMFAttributes> enc;
     MFCreateAttributes(&enc, 4);
-    enc->SetUINT32(CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(p.fps * 2));  // a keyframe every 2 s
+    enc->SetUINT32(CODECAPI_AVEncMPVGOPSize, static_cast<UINT32>(p.fps * p.gopSecs));  // time between keyframes
     if (quality) {
         enc->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality);
         enc->SetUINT32(CODECAPI_AVEncCommonQuality, static_cast<UINT32>(p.quality));
@@ -197,12 +198,13 @@ static bool TryOpen(Mp4Writer::Impl& p, bool hw, bool quality, std::wstring& inf
 }
 
 bool Mp4Writer::Open(const std::wstring& path, int w, int h, int fps, bool audio, std::wstring& info, int quality,
-                     int audioKbps, int kbps, int rotation) {
+                     int audioKbps, int kbps, int rotation, int gopSecs) {
     Impl& p = *p_;
     if (w < 2 || h < 2 || (w & 1) || (h & 1)) return false;
     p.quality = std::clamp(quality, 1, 100);
     p.kbps = std::max(0, kbps);
     p.rotation = rotation;
+    p.gopSecs = gopSecs;
     p.audioKbps = audioKbps <= 96 ? 96 : audioKbps <= 128 ? 128 : audioKbps <= 160 ? 160 : 192;
     if (!p.mfStarted) {
         if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return false;
@@ -358,11 +360,11 @@ struct MfScope {
 };
 
 // Shrinks one NV12 plane the same way: step 1 = brightness, step 2 = the two color values side by side.
-void DownscalePlane(const BYTE* src, LONG pitch, int sw, int sh, BYTE* dst, int dw, int dh, int step) {
+void DownscaleRows(const BYTE* src, LONG pitch, int sw, int sh, BYTE* dst, int dw, int dh, int step, int yBegin, int yEnd) {
     std::vector<int> x0(static_cast<size_t>(dw) + 1);
     for (int x = 0; x <= dw; ++x) x0[x] = static_cast<int>(static_cast<int64_t>(x) * sw / dw);
     std::vector<uint32_t> col(static_cast<size_t>(sw) * step);
-    for (int y = 0; y < dh; ++y) {
+    for (int y = yBegin; y < yEnd; ++y) {
         const int ya = static_cast<int>(static_cast<int64_t>(y) * sh / dh);
         const int yb = std::max(ya + 1, static_cast<int>(static_cast<int64_t>(y + 1) * sh / dh));
         std::fill(col.begin(), col.end(), 0u);
@@ -381,6 +383,19 @@ void DownscalePlane(const BYTE* src, LONG pitch, int sw, int sh, BYTE* dst, int 
             }
         }
     }
+}
+
+void DownscalePlane(const BYTE* src, LONG pitch, int sw, int sh, BYTE* dst, int dw, int dh, int step) {
+    // A band of rows per thread (a few: other choices may be being made at the same time).
+    const int n = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 4, 1, 5);
+    std::thread t[5];
+    for (int i = 1; i < n; ++i)
+        t[i] = std::thread([=] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            DownscaleRows(src, pitch, sw, sh, dst, dw, dh, step, dh * i / n, dh * (i + 1) / n);
+        });
+    DownscaleRows(src, pitch, sw, sh, dst, dw, dh, step, 0, dh / n);
+    for (int i = 1; i < n; ++i) t[i].join();
 }
 
 // A graphics card device for decoding, null when there is none (then the processor decodes).
@@ -618,6 +633,136 @@ void Mp4_Downscale(const uint32_t* src, int sw, int sh, uint32_t* dst, int dw, i
     for (int i = 1; i < n; ++i) t[i].join();
 }
 
+namespace {
+const wchar_t kTooBig[] = L"still over the limit";
+
+// Size of a file that may still be being written (the folder's own listing lags behind).
+uint64_t SizeNow(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    LARGE_INTEGER n{};
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    GetFileSizeEx(f, &n);
+    CloseHandle(f);
+    return static_cast<uint64_t>(n.QuadPart);
+}
+
+// H.264 with AAC sound (or none) in an .mp4: plays in Discord as it is. ms: how long it is.
+bool PlaysAnywhere(const std::wstring& path, uint32_t& ms) {
+    ComPtr<IMFSourceReader> r;
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &r))) return false;
+    ms = DurationMs(r.Get());
+    bool video = false;
+    for (DWORD i = 0;; ++i) {
+        ComPtr<IMFMediaType> t;
+        if (FAILED(r->GetNativeMediaType(i, 0, &t))) break;
+        GUID major{}, sub{};
+        t->GetGUID(MF_MT_MAJOR_TYPE, &major);
+        t->GetGUID(MF_MT_SUBTYPE, &sub);
+        if (major == MFMediaType_Video) {
+            if (sub != MFVideoFormat_H264 && sub != MFVideoFormat_H264_ES) return false;
+            video = true;
+        } else if (major == MFMediaType_Audio && sub != MFAudioFormat_AAC)
+            return false;
+    }
+    return video && path.size() > 4 && !_wcsicmp(path.c_str() + path.size() - 4, L".mp4");
+}
+}  // namespace
+
+bool Mp4_Fit(const std::wstring& src, const std::wstring& outPath, uint64_t maxBytes, const std::atomic<bool>& cancel,
+             std::wstring& err, uint64_t& size, LONGLONG from, LONGLONG to, std::atomic<int>* percentDone) {
+    std::atomic<int> own{0};
+    if (!percentDone) percentDone = &own;
+    size = 0;
+    const uint64_t srcBytes = SizeNow(src);
+    uint32_t ms = 0;
+    bool plays = false;
+    {
+        MfScope mf;
+        if (mf.mf) plays = PlaysAnywhere(src, ms);
+    }
+    const LONGLONG whole = std::max<LONGLONG>(1, ms * 10000LL);
+    const bool cut = from > 0 || to < whole - 500000;  // (the timeline ends within a frame of the video)
+    if (plays && !cut && srcBytes && srcBytes <= maxBytes && CopyFileW(src.c_str(), outPath.c_str(), FALSE)) {
+        size = srcBytes;
+        Log(L"Small enough as it is");
+        return true;
+    }
+    const double part = std::clamp(static_cast<double>(std::min(to, whole) - from) / whole, 0.0, 1.0);
+    // Measured on 2560x1392 screen recordings: the size goes up about 2.8% with each step of quality, and recordings
+    // are made at 70. The whole picture at quality 5 is easier to read than a smaller one of the same size.
+    constexpr double kStep = 0.028;
+    constexpr int kLowest = 5, kHighest = 70;
+    const double target = maxBytes * 0.92;
+    double q = kHighest + std::log(target / std::max(1.0, srcBytes * part)) / kStep;
+    int percent = 100, bestQ = 0;
+    // Too long for that: a smaller picture, at a quality that keeps its edges clean (size goes with its width).
+    constexpr int kSmallerQuality = 40;
+    const auto smaller = [&](double atLowest) {
+        percent = std::clamp(static_cast<int>(percent * 0.9 * target / atLowest), 10, 90);
+        q = kSmallerQuality;
+    };
+    const double guess = srcBytes * part * std::exp((kLowest - kHighest) * kStep);
+    if (guess > target * 1.6) smaller(guess);
+    double lowQ = 0, lowSize = 0, highQ = 0, highSize = 0;  // the nearest that fits, and that doesn't
+    std::wstring best;
+    for (int attempt = 0; attempt < 5 && !cancel; ++attempt) {
+        const int quality = std::clamp(static_cast<int>(std::lround(q)), kLowest, kHighest);
+        if (best.size() && (quality <= bestQ || (highQ > 0 && quality >= highQ))) break;  // nothing between them
+        VideoPreset vp{L"discord", L"", L"", percent, quality, 96};
+        vp.maxBytes = maxBytes;
+        const std::wstring file = best.empty() ? outPath : outPath + L".try.mp4";
+        *percentDone = 0;
+        const bool ok = Mp4_Shrink(src, vp, file, cancel, err, from, to, percentDone);
+        if (!ok && err != kTooBig) break;
+        size = ok ? SizeNow(file) : 0;
+        const bool fits = ok && size <= maxBytes;
+        // One stopped halfway: what it would have come to.
+        const double full = ok ? static_cast<double>(size) : maxBytes * 100.0 / std::max(3, percentDone->load());
+        Log(L"Fit: %d%% size, quality %d: %.1f MB%s", percent, quality, full / 1e6, ok ? L"" : L" (guessed, stopped)");
+        if (fits) {
+            if (!best.empty() && !MoveFileExW(file.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(file.c_str());
+            best = outPath;
+            bestQ = quality;
+            lowQ = quality;
+            lowSize = full;
+            if (quality == kHighest || full > maxBytes * (percent < 100 ? 0.6 : 0.75)) break;
+        } else {
+            DeleteFileW(file.c_str());
+            size = static_cast<uint64_t>(full);
+            highQ = quality;
+            highSize = full;
+            if (quality == kLowest && best.empty()) {
+                smaller(full);
+                highQ = 0;
+                continue;
+            }
+        }
+        if (lowQ > 0 && highQ > lowQ && highSize > lowSize)
+            q = lowQ + (highQ - lowQ) * std::log(target / lowSize) / std::log(highSize / lowSize);
+        else
+            q = quality + std::log(target / full) / kStep;
+    }
+    if (!best.empty()) {
+        size = SizeNow(outPath);
+        err.clear();
+        return !cancel;
+    }
+    // Very long: a bitrate and the picture size that goes with it.
+    int kbps = std::clamp(static_cast<int>(maxBytes * 8 * 0.93 / std::max(1.0, whole * part / 1e7) / 1000) - 96, 100, 8000);
+    for (int attempt = 0; attempt < 2 && !cancel && (err.empty() || err == kTooBig); ++attempt) {
+        const bool ok = Mp4_Shrink(src, {L"discord", L"", L"", 100, 70, 96, kbps}, outPath, cancel, err, from, to, percentDone);
+        if (!ok) break;
+        size = SizeNow(outPath);
+        if (size <= maxBytes) return true;
+        DeleteFileW(outPath.c_str());
+        kbps = std::max(100, static_cast<int>(kbps * 0.9 * maxBytes / size));
+        err = kTooBig;
+    }
+    if (cancel) DeleteFileW(outPath.c_str());
+    return false;
+}
+
 // from / to (100 ns) trim the video: frames are kept by their time (to the frame), sound to the
 // sample, and both move up by `from`, so they stay in step.
 bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstring& outPath,
@@ -669,12 +814,13 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
         }
         int ow = W, oh = H;
         if (vp.videoKbps > 0) Mp4_FitSize(W, H, fps, vp.videoKbps, ow, oh);
+        else if (vp.maxBytes) Mp4_ShrinkSize(W, H, vp.percent, true, ow, oh);
         else Mp4_ShrinkSize(W, H, vp.percent, busy, ow, oh);
 
         Mp4Writer w;
         std::wstring info;
         if (!w.Open(outPath, ow, oh, fps, sound, info, vp.quality ? vp.quality : 70, vp.audioKbps, vp.videoKbps,
-                    in.rotation)) {
+                    in.rotation, vp.maxBytes ? 10 : 2)) {  // fewer keyframes: more room for the picture
             err = L"no encoder";
             return false;
         }
@@ -704,6 +850,11 @@ bool Mp4_Shrink(const std::wstring& src, const VideoPreset& vp, const std::wstri
                 else aEnd = true;
             }
             if (!s) continue;
+            if (vp.maxBytes && idx == vIdx && frames % 60 == 59 && SizeNow(outPath) > vp.maxBytes) {
+                err = kTooBig;
+                failed = true;
+                break;
+            }
             ComPtr<IMFMediaBuffer> buf;
             if (FAILED(s->GetBufferByIndex(0, &buf))) continue;
             if (idx == vIdx) {

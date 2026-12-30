@@ -609,25 +609,26 @@ void StartEncoders(int except = -1) {
     if (trimmed) Log(L"Trim: %u to %u ms of %u", R.trimFrom, R.trimTo, rec.durationMs);
     const LONGLONG from100 = static_cast<LONGLONG>(from) * 10000;
     const LONGLONG to100 = to == UINT32_MAX ? LLONG_MAX : static_cast<LONGLONG>(to) * 10000;
-    // For Discord: a video at the bitrate that fills the size limit; made again a little lower if it ends up over.
+    // For Discord: the best that stays under the size limit.
     R.enc[kDiscord].path = stem + L"-discord.mp4";
     if (except != kDiscord) R.encoders[kDiscord] = std::thread([file, notify, from, to, from100, to100, video = rec.video,
-                                        lenMs = R.trimTo - R.trimFrom,
-                                        srcKbps = rec.existing ? static_cast<int>(FileSize(file) * 8 / rec.durationMs) : 0] {
+                                        lenMs = R.trimTo - R.trimFrom] {
         Encoded& e = R.enc[kDiscord];
         const ULONGLONG t0 = GetTickCount64();
         std::wstring err;
-        const int audioKbps = video ? 96 : 0;
+        if (video) {
+            e.ok = Mp4_Fit(file, e.path, kDiscordBytes, R.cancelEncode[kDiscord], err, e.size, from100, to100, &R.percent[kDiscord]);
+            e.ms = GetTickCount64() - t0;
+            if (!R.cancelEncode[kDiscord])
+                Log(L"Discord: %s in %llu ms%s%s", SizeText(e.size).c_str(), e.ms, e.ok ? L"" : L", failed: ", err.c_str());
+            e.done = true;
+            PostMessageW(notify, WM_GIF_ENCODED, kDiscord, 0);
+            return;
+        }
         const double secs = std::max(1.0, lenMs / 1000.0);
-        int kbps = std::clamp(static_cast<int>(kDiscordBytes * 8 * 0.93 / secs / 1000) - audioKbps, 150, 8000);
-        if (srcKbps) kbps = std::min(kbps, std::max(300, srcKbps * 3 / 2));  // more only makes a small file bigger
+        int kbps = std::clamp(static_cast<int>(kDiscordBytes * 8 * 0.93 / secs / 1000), 150, 8000);
         for (int attempt = 0; attempt < 3 && !R.cancelEncode[kDiscord]; ++attempt) {
-            if (video) {
-                VideoPreset dp{L"discord", L"", L"", 100, 70, 96, kbps};
-                e.ok = Mp4_Shrink(file, dp, e.path, R.cancelEncode[kDiscord], err, from100, to100, &R.percent[kDiscord]);
-            } else {
-                e.ok = Gif_ToMp4(file, e.path, kbps, R.cancelEncode[kDiscord], err, from, to);
-            }
+            e.ok = Gif_ToMp4(file, e.path, kbps, R.cancelEncode[kDiscord], err, from, to);
             e.size = e.ok ? FileSize(e.path) : 0;
             if (!e.ok || e.size <= kDiscordBytes) break;
             kbps = std::max(100, static_cast<int>(kbps * 0.9 * kDiscordBytes / e.size));
@@ -1886,6 +1887,16 @@ int Recorder_BenchVideo(const RECT& area, int ms, const std::wstring& outPath) {
         ok ? SizeText(size).c_str() : L"FAILED", rec->error.empty() ? L"" : L": ", rec->error.c_str());
     Log(L"Video bench sound: %s", rec->soundInfo.empty() ? L"off" : rec->soundInfo.c_str());
     DeleteFileW(rec->file.c_str());
+    return ok ? 0 : 3;
+}
+
+int Recorder_BenchFit(const std::wstring& in, const std::wstring& out, int fromMs, int toMs) {
+    std::atomic<bool> cancel{false};
+    std::wstring err;
+    uint64_t size = 0;
+    const double t0 = NowMs();
+    const bool ok = Mp4_Fit(in, out, kDiscordBytes, cancel, err, size, fromMs * 10000LL, toMs ? toMs * 10000LL : LLONG_MAX);
+    Log(L"Video fit: %s in %.0f ms%s%s", SizeText(size).c_str(), NowMs() - t0, ok ? L"" : L", FAILED: ", err.c_str());
     return ok ? 0 : 3;
 }
 

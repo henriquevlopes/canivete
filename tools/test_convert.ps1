@@ -205,7 +205,7 @@ try {
     $made = Join-Path $vids "Phone (Discord).mp4"
     $o = Probe $phone; $m = Probe $made
     Check ($m.rot -eq $o.rot -and $m.rot -ne 0) "phone copy is turned like the original ($($m.rot), $($o.rot))"
-    Check ($m.bytes -lt 2 * $o.bytes) "a small video stays small ($($o.bytes) -> $($m.bytes) bytes)"
+    Check ($m.bytes -eq $o.bytes) "a video that already fits is copied as it is ($($o.bytes) -> $($m.bytes) bytes)"
     (Get-Item -LiteralPath $made).LastWriteTime = (Get-Date).AddHours(-8)
     [void](ConvertTile 2)
     $save = SaveWnd
@@ -241,6 +241,7 @@ try {
     Check (-not (Test-Path -LiteralPath (Join-Path $vids "Long (smallest).mp4"))) "only the picked one is saved"
     $m = Probe (Join-Path $vids "Long (Discord).mp4")
     Check ($m.bytes -lt 20e6 -and [math]::Abs($m.sec - 150) -lt 0.3 -and $m.sound) "long video under 20 MB, whole length, with sound ($($m.bytes) bytes, $($m.sec) s)"
+    Check ((LastLog "Fit:") -match "Fit: 100% size") "long video keeps its picture size ($(LastLog 'Fit:'))"
     (Get-Item -LiteralPath (Join-Path $vids "Long (Discord).mp4")).LastWriteTime = (Get-Date).AddHours(-9)
     [void](ConvertTile 0)
     $save = SaveWnd
